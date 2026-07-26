@@ -1,10 +1,11 @@
 """Replay the cross-language ``.dependably`` conformance fixtures.
 
 The fixtures under ``tests/conformance/dependably/cases`` are vendored verbatim
-from checker-npm's ``conformance/dependably/`` and pin the spec behaviour every
-Dependably tool must implement (docs/dependably-config-spec.md). This adapter
-exercises pycheck's exception grammar (``src/validators/exceptions.py``) against
-them.
+from the Dependably spec repository and pin the spec behaviour every Dependably
+tool must implement (its ``docs/dependably-config-spec.md``). The pinned commit
+and the re-sync command are recorded in ``tests/conformance/VENDOR.md``; edit the
+spec repository and re-sync rather than editing the copy. This adapter exercises
+pycheck's exception grammar (``src/validators/exceptions.py``) against them.
 
 Scope: pycheck ports the exception matcher + parse-validation. This runner
 replays the two fixture families that exercise those:

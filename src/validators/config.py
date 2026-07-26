@@ -110,7 +110,9 @@ def rule_severity(rules: Dict[str, Any], rule_id: Optional[str]) -> Optional[str
     return str(entry[0]) if isinstance(entry, list) else str(entry)
 
 
-# Keys pycheck recognizes inside ``common`` / its own section. Unknown keys warn.
+# Keys pycheck recognizes inside its own section (spec §8). An unknown key there
+# warns; inside ``common`` it is ignored, because ``common`` is shared with sibling
+# tools whose own keys pycheck has no reason to recognize.
 _KNOWN_SECTION_KEYS = frozenset(
     {"rules", "exceptions", "exclude", "failOn", "allowedRegistryHosts", "allowedLocalFeeds"}
 )
@@ -331,7 +333,6 @@ def _resolve_tool_section(parsed: Dict[str, Any], warnings: List[Warning_]) -> D
             )
         )
 
-    _warn_unknown_keys(common, "common", warnings)
     _warn_unknown_keys(tool, SECTION_KEY, warnings)
 
     rules = _merge_rules(common.get("rules"), tool.get("rules"))
@@ -353,6 +354,12 @@ def _as_section(section: Any) -> Dict[str, Any]:
 
 
 def _warn_unknown_keys(section: Dict[str, Any], label: str, warnings: List[Warning_]) -> None:
+    """Warn about keys pycheck does not recognize in its own section.
+
+    Only ever called for the tool's own section. ``common`` is deliberately not
+    checked: every tool reads the same ``common`` block, so warning there means
+    warning about a sibling tool's perfectly valid key.
+    """
     for key in section:
         if key not in _KNOWN_SECTION_KEYS:
             warnings.append(Warning_("UNKNOWN_KEY", f'unknown key "{label}.{key}" in shared config -- ignoring'))

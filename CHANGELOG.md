@@ -4,6 +4,16 @@ All notable changes to `pycheck` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **An unrecognized key in the `.dependably` `common` section no longer warns.** `common` is
+  shared by every tool in the suite, so a key pycheck does not know is normally a sibling
+  tool's legitimate key, not a typo — warning on it made a correct config noisy in proportion
+  to how many tools an org runs. The warning is now raised only for the `pycheck` section,
+  matching how unknown *rule ids* were already handled and what the spec requires (§8).
+
 ## [1.3.0] - 2026-07-16
 
 ### Changed
