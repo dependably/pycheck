@@ -89,10 +89,18 @@ class TestValidation:
         assert "UNKNOWN_KEY" in _codes(model)
         assert model["fail_on"] == {"count": 1}
 
-    def test_unknown_key_in_common_warns(self, tmp_path):
+    def test_unknown_key_in_common_tolerated(self, tmp_path):
+        # ``common`` is shared with the sibling tools, so a key pycheck does not
+        # know there is somebody else's key, not a typo (spec §8).
         _write(tmp_path / ".dependably", '{"common": {"bogus": 1}}')
         model = load_config(target=tmp_path)
-        assert "UNKNOWN_KEY" in _codes(model)
+        assert "UNKNOWN_KEY" not in _codes(model)
+
+    def test_unknown_key_in_common_does_not_mask_own_section(self, tmp_path):
+        _write(tmp_path / ".dependably", '{"common": {"bogus": 1}, "pycheck": {"exclde": ["typo/**"]}}')
+        model = load_config(target=tmp_path)
+        messages = [w.message for w in model["warnings"] if w.code == "UNKNOWN_KEY"]
+        assert messages == ['unknown key "pycheck.exclde" in shared config -- ignoring']
 
     def test_bad_severity_errors(self, tmp_path):
         _write(tmp_path / ".dependably", '{"pycheck": {"rules": {"unused-import": "fatal"}}}')
