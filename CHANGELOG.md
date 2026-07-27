@@ -8,6 +8,14 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ### Fixed
 
+- **`failOn.severity: "warning"` now actually gates on warning-level findings.** pycheck
+  mapped the word `warning` onto two different rungs of the spec §4.2 severity ladder:
+  `validators.config` correctly resolved a config's `failOn.severity: "warning"` to
+  `moderate`, but `checker._SEVERITY_LADDER` ranked an internal warning finding one rung
+  lower, at `low` — so the gate threshold sat above every warning it was meant to catch and
+  could never trip. A `warn`-severity rule violation (e.g. `possible-intentional-import`) is
+  now ranked `moderate`, matching the config-side alias, so a `failOn: {"severity": "warning"}`
+  gate trips on it as documented.
 - **An unrecognized key in the `.dependably` `common` section no longer warns.** `common` is
   shared by every tool in the suite, so a key pycheck does not know is normally a sibling
   tool's legitimate key, not a typo — warning on it made a correct config noisy in proportion

@@ -180,19 +180,7 @@ WAIVED: Dict[str, str] = {}
 # Cases pycheck replays but does not satisfy. Each is a BUG, not a waiver: the case is
 # replayed and asserted to STILL FAIL, so fixing the bug trips this suite and forces the
 # entry to be deleted. The entry cannot outlive the defect.
-KNOWN_DIVERGENCES: Dict[str, str] = {
-    "exceptions-expired": (
-        "pycheck maps the word `warning` onto two different rungs of the §4.2 ladder. "
-        '`validators.config._SEVERITY_ALIASES` resolves a file\'s `failOn.severity: "warning"` '
-        "to `moderate`, which is what the spec says; `checker._SEVERITY_LADDER` ranks an "
-        "internal warning finding as `low`. A gate written the documented way therefore sits "
-        "one rung above every warning it was meant to catch and can never trip: this case's "
-        "expired exception re-arms its finding, the run should gate, and pycheck exits clean. "
-        'Reproduces outside the corpus -- a repo with `failOn: {severity: "warning"}` and one '
-        "REQ_UNPINNED warning exits 0, while `--fail-on severity=low` on the same run exits 1. "
-        "Fixing it means picking one rung for a warning-class finding across both modules."
-    ),
-}
+KNOWN_DIVERGENCES: Dict[str, str] = {}
 
 # The `expect` axes each lane actually asserts. A case declaring an axis its lane does
 # not assert would be under-tested and pass for free, which the coverage tests forbid.

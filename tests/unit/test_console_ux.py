@@ -122,7 +122,7 @@ class TestPossiblyIntentionalImports:
         finding = checker.findings[0]
         assert finding["code"] == "possible-intentional-import"
         # Internal severity is "warning" -> the shared JSON ladder maps it to
-        # "low" (see build_json_report / _to_finding), lower than a definite
+        # "moderate" (see build_json_report / _to_finding), lower than a definite
         # unused import's "error" -> "high".
         assert finding["severity"] == "warning"
 

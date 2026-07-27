@@ -134,7 +134,7 @@ class TestValidateJsonOutput:
             assert f["category"] == "config"
             assert f["location"]["file"].endswith("pip.conf")
             assert set(f["location"]) == {"file", "line", "column"}
-            assert f["severity"] in {"high", "low"}
+            assert f["severity"] in {"high", "moderate"}
         assert rule_ids  # non-empty
 
     @pytest.mark.integration
