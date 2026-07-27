@@ -36,8 +36,10 @@ TOOL_NAME = "Dependably.pycheck"
 SCHEMA_VERSION = "1.0"
 
 # pycheck's internal severities map onto the single shared ladder
-# (critical > high > moderate > low > info). error->high, warning->low.
-_SEVERITY_LADDER: Dict[str, str] = {"error": "high", "warning": "low"}
+# (critical > high > moderate > low > info). error->high, warning->moderate,
+# matching spec §4.2's alias table (also honoured by
+# validators.config._SEVERITY_ALIASES when parsing failOn.severity).
+_SEVERITY_LADDER: Dict[str, str] = {"error": "high", "warning": "moderate"}
 
 # Numeric rank for the shared severity ladder (higher == more severe). Used by
 # the unified ``--fail-on`` gate to compare a finding's severity to a threshold.

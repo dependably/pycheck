@@ -90,7 +90,7 @@ python src/checker.py --validate .
 - `--fail-on <key>=<value>` is the suite-canonical CI gate (repeatable), parsed
   by `parse_fail_on` and evaluated by `gate_trips` in `checker.py`:
   `severity=<critical|high|moderate|low|info>` trips on any finding at/above the
-  level (internal `error`->`high`, `warning`->`low`); `count=<N>` trips when
+  level (internal `error`->`high`, `warning`->`moderate`); `count=<N>` trips when
   findings exceed N. A malformed rule is an argparse usage error (exit 2). The
   gate is **additive**: it can only escalate an otherwise-clean run (exit 0) to a
   finding (exit 1) — it never relaxes the default `--check`/`--validate` gates.
