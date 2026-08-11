@@ -23,6 +23,21 @@
 #   SONAR_TOKEN           SonarQube analysis token (masked)
 #   SONAR_HOST_URL        SonarQube server base URL
 
+# Container images come from the Dependably OCI pull-through proxy, not Docker Hub
+# directly. The runners cannot resolve Docker Hub's CDN
+# (production.cloudfront.docker.com), so a bare `python:3.11-slim` only works while
+# that exact tag is still cached on the runner — which is why the unit-tests matrix
+# failed on 3.9/3.10/3.11/3.13 while 3.12 (the default image, pulled constantly)
+# kept passing. Routing through the proxy makes the pull independent of runner cache
+# state. Auth is the standard DOCKER_AUTH_CONFIG variable the executor already uses.
+#
+# Only the Docker Hub *library* images are routed here. The digest-pinned
+# third-party scanner images (trufflehog, snyk, sonar-scanner) still reference
+# docker.io and remain exposed to the same cache dependency; they are left alone
+# because they currently resolve and changing them is a separate, larger change.
+variables:
+  DEP_IMAGE_REGISTRY: "dependably.northwardlabs.ca"
+
 # Avoid running a branch pipeline AND an MR pipeline at once when an MR is open.
 workflow:
   rules:
@@ -41,7 +56,7 @@ workflow:
 # runs; the publish / sbom-publish jobs override this to false (don't kill an
 # in-flight upload).
 default:
-  image: python:3.12-slim
+  image: ${DEP_IMAGE_REGISTRY}/library/python:3.12-slim
   interruptible: true
 
 stages:
@@ -99,7 +114,7 @@ lint:
 unit-tests:
   stage: test
   <<: *dev_install
-  image: python:${PYTHON_VERSION}-slim
+  image: ${DEP_IMAGE_REGISTRY}/library/python:${PYTHON_VERSION}-slim
   parallel:
     matrix:
       - PYTHON_VERSION: ["3.9", "3.10", "3.11", "3.12", "3.13"]
@@ -219,7 +234,7 @@ sonarqube-check:
 # longer matches what it claims to be pinned at.
 vendor-corpus-check:
   stage: test
-  image: alpine:3
+  image: ${DEP_IMAGE_REGISTRY}/library/alpine:3
   script:
     - apk add --no-cache git diffutils
     - sh ci/verify-vendored-corpus.sh tests/conformance
