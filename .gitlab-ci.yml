@@ -14,7 +14,8 @@
 # pinned by digest so versions can't drift; the base python image is pinned by
 # tag. Required CI/CD variables (Settings → CI/CD → Variables), "Masked":
 #   REGISTRY_URL          private package index base, e.g. https://dependably.northwardlabs.ca/
-#   REGISTRY_KEY          upload token for that registry (twine password)
+#   REGISTRY_PUBLISH_KEY  Protected + Masked — upload token (twine password)
+#   REGISTRY_KEY          Unprotected + Masked — read-only token (pip index)
 #   REGISTRY_USER         (optional) twine username; defaults to __token__
 #   dependencyTrack_url   Dependency-Track base URL
 #   dependencyTrack_token DT API key with BOM_UPLOAD + PROJECT_CREATION_UPLOAD
@@ -346,7 +347,14 @@ publish:
     # is a pure-Python `py3-none-any` universal wheel, so it's sufficient on its
     # own for every pip consumer; publishing just it keeps name and content in sync.
     - echo "Uploading $(ls dist/*.whl) to $UPLOAD_URL"
-    - TWINE_USERNAME="${REGISTRY_USER:-__token__}" TWINE_PASSWORD="$REGISTRY_KEY"
+    # The upload authenticates with REGISTRY_PUBLISH_KEY (protected + masked,
+    # publish:pypi). REGISTRY_KEY — used by the pip.conf above — is unprotected and
+    # scoped read-only on the registry, so it is deliberately not accepted here, not
+    # even as a fallback: it could not complete the upload, and offering it would
+    # only turn this check into an opaque 403 mid-POST.
+    - |
+      : "${REGISTRY_PUBLISH_KEY:?must be set as a Protected + Masked CI/CD variable; if it is set and still empty here, this ref is not protected}"
+    - TWINE_USERNAME="${REGISTRY_USER:-__token__}" TWINE_PASSWORD="$REGISTRY_PUBLISH_KEY"
       twine upload --non-interactive --repository-url "$UPLOAD_URL" dist/*.whl
 
 # Mirror the source to the public GitHub repo (dependably/pycheck). It sits
