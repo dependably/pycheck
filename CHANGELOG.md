@@ -6,8 +6,81 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-09-12
+
+### Added
+
+- **`--imports`: a read-only export of Python import facts.** pycheck already computes,
+  per file, which imports exist and whether each bound name is referenced — that is how
+  `--check` finds unused imports. A second consumer (the sbom-reach reachability tool)
+  had reimplemented a weaker, line-wise version of the same analysis, and got `__all__`
+  re-exports and string forward-ref annotations wrong: a scanner that masks string
+  literals cannot see them. `--imports` publishes the facts instead. Per file, per import
+  site: the top-level `module` and the two-segment `qualified` name, `line`, `kind`
+  (plain / from-import / dynamic), `relative`, `conditional`, `bindings`, `referenced`,
+  `reexported`, and the `attributes` accessed on each binding. pycheck learns nothing
+  about distributions, purls or vulnerabilities — mapping an import name to the
+  distribution that ships it (`PyYAML` → `yaml`) stays with the consumer, which has the
+  installed metadata to do it properly.
+- **`attributes` carries the whole dotted chain** accessed on a binding — `yaml.load` →
+  `load`, `google.genai.Client` → `genai.Client`, `a.b.c.run` → `b.c.run` (maximal chain
+  only, never its prefixes). For a dotted or namespace module the first segment is module
+  path rather than symbol, so a truncated chain answers nothing about `google-genai`,
+  precisely the kind of distribution whose symbols a consumer asks about; matched against
+  `qualified`, the prefix strips off and leaves `Client`. A chain running through a call
+  or subscript ends there, so a method invoked on an *instance* of an imported class
+  (`BeautifulSoup(html).find_all(...)`) is deliberately absent: attributing it would need
+  type inference, which a facts tool must not guess at. Documented, because an empty
+  `attributes` is opaque — "no attribute access on the binding was observed", never
+  "that symbol is unused".
+- **A sibling document type, not a new finding kind.** Import facts have no severity, so
+  putting them in the shared envelope's `findings` array would be a lie (and would let
+  `--fail-on` gate CI on ordinary imports). The imports document keeps the envelope's
+  identity fields (`tool` / `toolVersion` / `schemaVersion` / `target` / `summary`),
+  replaces `findings` with `imports`, and adds an explicit `documentType` discriminator
+  so a consumer never has to infer the payload from whichever key happens to be present.
+  The findings envelope is untouched: a document with no `documentType` is a findings
+  document. This is the precedent for nucheck and npm-check growing facts documents of
+  their own.
+- **`unanalyzable` is part of the contract.** Every path that could not be read or parsed
+  is reported there with a `kind` (`file` or `directory`) and a reason, and counted in
+  `summary`; a scan that hits one still succeeds and reports the rest. That includes whole
+  **directories** the walk could not list or would not follow — discovery walks with
+  `os.walk(onerror=...)` rather than `Path.glob`, which silently swallows an unreadable
+  directory and never descends a symlinked one, so a symlinked package directory used to
+  disappear from the document altogether. Symlinked directories are deliberately not
+  followed (a link can leave the tree or cycle) and are reported as a gap; naming one as
+  the target scans it normally. `--check` / `--cleanup` discovery is unchanged for every
+  tree that does not contain a *directory* whose own name ends in `.py` (see Fixed,
+  below). A file that parses but is too deeply nested to walk is reported
+  (`analysis error: RecursionError`) rather than coming back as "imports nothing".
+  Absence of evidence is only a negative if the search actually ran — a silently skipped
+  path would let a consumer report "nothing references this" about code nobody read.
+  Reasons carry no machine-specific paths, and the document is deterministic (files and
+  `unanalyzable` sorted by path, sites in source order), so it depends on neither
+  filesystem iteration order nor the interpreter version.
+- **`--modules A,B,C`** — an `--imports` emission filter for large trees. It changes
+  which sites are printed, never the facts: every scanned file is still listed, and a
+  kept site is identical to its unfiltered form. `summary.imports` is the post-filter
+  count, so it always matches the document; `scanned` and `analyzed` are unaffected.
+- `--imports` is a report, not a gate: it exits `0` whenever the scan ran, including when
+  files were unanalyzable, and `--fail-on` is inert in the mode.
+
 ### Fixed
 
+- **A directory whose name ends in `.py` no longer aborts the whole scan.** `Path.glob`
+  reported such a directory as a *file*, so `--check` failed the entire run with
+  `Path is not a file: .../pkg.py` and exited `2` without emitting any document. The
+  `os.walk`-based discovery separates directories from files, so the directory is walked
+  (its contents are scanned) and the run completes normally. This is the one user-visible
+  difference in `--check` / `--cleanup` discovery: on such a tree the exit code changes
+  from `2` to whatever the findings warrant, and a JSON document is now produced where
+  none was before.
+- **A file named literally `.py` (or `.pyw`) is scanned again.** It has no suffix by
+  `pathlib`'s reckoning — the name is all stem — so a `Path(name).suffix` test dropped it
+  from every mode with no `unanalyzable` entry, while `glob("*.py")` had matched it. The
+  walk now tests `name.endswith(...)`. Microscopic in practice, but a path vanishing
+  unremarked is precisely the class `unanalyzable` exists to eliminate.
 - **`failOn.severity: "warning"` now actually gates on warning-level findings.** pycheck
   mapped the word `warning` onto two different rungs of the spec §4.2 severity ladder:
   `validators.config` correctly resolved a config's `failOn.severity: "warning"` to

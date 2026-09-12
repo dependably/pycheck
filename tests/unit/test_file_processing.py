@@ -301,7 +301,11 @@ class TestDirectoryProcessing:
 
     def test_process_directory_permission_error(self, tmp_path):
         """Test processing directory with permission error."""
-        with patch.object(Path, "glob", side_effect=PermissionError("Access denied")):
+        # Discovery walks with os.walk now (Path.glob silently swallowed the
+        # very errors it should surface, so a whole unreadable directory could
+        # vanish from a scan). Same assertion, patched at the seam that exists:
+        # a traversal PermissionError still surfaces as an ImportCheckerError.
+        with patch("checker.os.walk", side_effect=PermissionError("Access denied")):
             with pytest.raises(ImportCheckerError) as excinfo:
                 self.checker.process_directory(tmp_path)
 

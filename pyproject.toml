@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Dependably.pycheck"
-version = "1.3.0"
+version = "1.4.0"
 description = "A tool to analyze Python files for unused imports and optionally clean them up"
 readme = "readme.md"
 requires-python = ">=3.9"
@@ -114,7 +114,7 @@ strict_equality = true
 # installed-wheel layout (``src.*``). It also imports the optional ``tomli``
 # backport on Python < 3.11. Don't flag those import shims as missing.
 [[tool.mypy.overrides]]
-module = ["checker", "validators.*", "tomli"]
+module = ["checker", "import_facts", "validators.*", "tomli"]
 ignore_missing_imports = true
 
 # Pytest configuration
