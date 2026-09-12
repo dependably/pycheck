@@ -10,13 +10,14 @@ import argparse
 import ast
 import io
 import json
+import os
 import shutil
 import sys
 import tokenize
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 # Process exit codes, aligned with the Dependably suite convention:
 #   0 clean · 1 findings (block) · 2 usage error / operational-internal error.
@@ -121,6 +122,22 @@ def parse_rule_overrides(specs: List[str]) -> Dict[str, str]:
             raise ValueError(f"invalid --rule severity '{severity}': choose from {', '.join(SEVERITIES)}")
         overrides[rule_id] = severity
     return overrides
+
+
+def parse_modules(spec: Optional[str]) -> Optional[Set[str]]:
+    """Validate the ``--imports --modules A,B,C`` emission filter.
+
+    Returns the set of top-level module names, or ``None`` when the flag was not
+    given (emit every module). Raises ``ValueError`` (usage-style message) when
+    the value holds no names, so an empty filter can never be mistaken for
+    "no imports found".
+    """
+    if spec is None:
+        return None
+    names = {part.strip() for part in spec.split(",") if part.strip()}
+    if not names:
+        raise ValueError("invalid --modules value: expected a comma-separated list of module names")
+    return names
 
 
 def gate_trips(raw_findings: List[Dict[str, Any]], rules: List[Tuple[str, str]]) -> bool:
@@ -1516,18 +1533,8 @@ class ImportChecker:
 
     @staticmethod
     def _display_path(path: Path) -> str:
-        """``path`` relative to the current working directory when possible.
-
-        Matches the JSON envelope's ``target`` convention (a relative target
-        stays relative) instead of always showing the same long absolute
-        prefix on every line. Falls back to the absolute path when ``path``
-        does not lie under the cwd (e.g. the target was given via an
-        unrelated absolute path, or in tests using a tmp directory).
-        """
-        try:
-            return str(path.relative_to(Path.cwd()))
-        except ValueError:
-            return str(path)
+        """See :func:`display_path` (kept as a method for the existing call sites)."""
+        return display_path(path)
 
     def _read_and_parse(self, file_path: Path) -> Tuple[str, ast.AST, str]:
         """Read a file and parse it into an AST.
@@ -1724,24 +1731,10 @@ class ImportChecker:
             raise ImportCheckerError(f"Error processing file {file_path}: {e}")
 
     # Directory names never scanned during a recursive walk (in addition to any
-    # dot-prefixed / hidden directory).
+    # dot-prefixed / hidden directory). Applied to directory components *below*
+    # the target by ``_walkable_dirs``, so pointing the tool at a path that
+    # itself sits under a dot-directory still works.
     _EXCLUDED_DIRS = frozenset({"venv", "node_modules", "site-packages", "__pycache__"})
-
-    @staticmethod
-    def _is_excluded_path(file_path: Path, root: Path) -> bool:
-        """True if ``file_path`` lies under a hidden or vendored directory of ``root``.
-
-        Only directory components *below* the target are considered, so pointing
-        the tool at a path that happens to sit under a dot-directory still works.
-        """
-        try:
-            rel = file_path.relative_to(root)
-        except ValueError:
-            return False
-        for part in rel.parts[:-1]:  # directory components, excluding the filename
-            if part.startswith(".") or part in ImportChecker._EXCLUDED_DIRS:
-                return True
-        return False
 
     def process_directory(self, directory_path: Path, recursive: bool = True) -> None:
         """
@@ -1778,14 +1771,8 @@ class ImportChecker:
             raise ImportCheckerError(f"Error processing directory {directory_path}: {e}")
 
     def _discover_python_files(self, directory_path: Path, recursive: bool) -> List[Path]:
-        """Return sorted .py/.pyw files under a directory, skipping vendored dirs."""
-        patterns = ("**/*.py", "**/*.pyw") if recursive else ("*.py", "*.pyw")
-        return sorted(
-            f
-            for pattern in patterns
-            for f in directory_path.glob(pattern)
-            if not self._is_excluded_path(f, directory_path)
-        )
+        """See :func:`discover_python_files` (kept as a method for existing call sites)."""
+        return discover_python_files(directory_path, recursive)
 
     def _process_files(self, python_files: List[Path]) -> None:
         """Process every file, surfacing per-file failures together at the end.
@@ -1849,6 +1836,107 @@ class ImportChecker:
             raise ImportCheckerError(f"Unexpected error during processing: {e}")
 
 
+def display_path(path: Path) -> str:
+    """``path`` relative to the current working directory when possible.
+
+    Matches the JSON envelope's ``target`` convention (a relative target stays
+    relative) instead of always showing the same long absolute prefix on every
+    line. Falls back to the absolute path when ``path`` does not lie under the
+    cwd (e.g. the target was given via an unrelated absolute path, or in tests
+    using a tmp directory). Module-level so every mode -- including
+    ``--imports``, which lives in its own module -- prints paths identically.
+    """
+    try:
+        return str(path.relative_to(Path.cwd()))
+    except ValueError:
+        return str(path)
+
+
+PYTHON_SUFFIXES = (".py", ".pyw")
+
+# Reasons passed to ``discover_python_files``'s ``on_skip``: a directory the
+# walk did not look inside. ``--imports`` turns these into ``unanalyzable``
+# entries; the other modes ignore them, exactly as the old glob did.
+SKIP_SYMLINKED_DIR = "symlinked directory not followed"
+SKIP_UNLISTABLE_DIR = "unlistable directory"
+
+
+def discover_python_files(
+    directory_path: Path,
+    recursive: bool,
+    on_skip: Optional[Callable[[Path, str], None]] = None,
+) -> List[Path]:
+    """Return sorted .py/.pyw files under a directory, skipping vendored dirs.
+
+    Sorted, so a scan's file order never depends on filesystem iteration order.
+    Module-level so ``--imports`` scans exactly the same set of files, with the
+    same hidden/vendored-directory exclusions, that ``--check`` scans.
+
+    Walks with ``os.walk`` rather than ``Path.glob`` because glob is SILENT
+    about what it could not look at: it swallows the ``OSError`` from an
+    unreadable directory and never descends a symlinked one, so those files
+    simply vanish from the scan. ``on_skip(path, reason)`` reports each such
+    directory, which is how ``--imports`` can put it in ``unanalyzable``
+    instead of letting a consumer read "no import of X" as evidence. Passing
+    no callback (``--check`` / ``--cleanup``) keeps the old silent behaviour,
+    and the returned file list is identical either way.
+
+    Symlinked directories are deliberately NOT followed: a link can point
+    outside the target (a whole stdlib) or into a cycle. They are reported as
+    skipped instead, and naming one as the target scans it normally.
+    """
+    found: List[Path] = []
+    for root, dirnames, filenames in os.walk(directory_path, onerror=_skip_walk_error(on_skip)):
+        root_path = Path(root)
+        dirnames[:] = _walkable_dirs(root_path, dirnames, recursive, on_skip)
+        # `name.endswith`, not `Path(name).suffix`: a file named literally
+        # `.py` is all stem and has no suffix by pathlib's reckoning, so the
+        # suffix test drops it from every mode with no `unanalyzable` entry --
+        # a file vanishing unremarked, which is the one thing this document
+        # exists to prevent. `glob("*.py")` matched it before this walk.
+        found.extend(root_path / name for name in filenames if name.endswith(PYTHON_SUFFIXES))
+    return sorted(found)
+
+
+def _walkable_dirs(
+    root: Path,
+    dirnames: List[str],
+    recursive: bool,
+    on_skip: Optional[Callable[[Path, str], None]],
+) -> List[str]:
+    """Subdirectories to descend into, reporting the ones deliberately skipped.
+
+    Hidden and vendored directories are excluded by policy (documented, not a
+    failure), so they are not reported; a symlinked directory is a gap in the
+    search, so it is. With ``recursive=False`` nothing is descended and nothing
+    is reported -- the user asked for the top level only.
+    """
+    if not recursive:
+        return []
+    keep: List[str] = []
+    for name in sorted(dirnames):
+        if name.startswith(".") or name in ImportChecker._EXCLUDED_DIRS:
+            continue
+        child = root / name
+        if child.is_symlink():
+            if on_skip is not None:
+                on_skip(child, SKIP_SYMLINKED_DIR)
+            continue
+        keep.append(name)
+    return keep
+
+
+def _skip_walk_error(on_skip: Optional[Callable[[Path, str], None]]) -> Callable[[OSError], None]:
+    """``os.walk`` error handler that reports an unlistable directory."""
+
+    def handle(error: OSError) -> None:
+        if on_skip is None or not error.filename:
+            return
+        on_skip(Path(str(error.filename)), f"{SKIP_UNLISTABLE_DIR}: {error.strerror or type(error).__name__}")
+
+    return handle
+
+
 def validate_target_path(path_str: str) -> Path:
     """
     Validate and convert target path string to Path object.
@@ -1893,6 +1981,8 @@ Examples:
   %(prog)s --cleanup --no-recursive src/       # Clean directory non-recursively
   %(prog)s --cleanup myfile.py --verbose       # Clean file with verbose output
   %(prog)s --validate .                        # Validate config artifacts in this directory
+  %(prog)s --imports src/                      # Export import facts as JSON (no findings)
+  %(prog)s --imports src/ --modules yaml,click # ...only these top-level modules
         """,
     )
 
@@ -1906,6 +1996,16 @@ Examples:
         "--validate",
         action="store_true",
         help="Validate committed config artifacts (pyproject.toml, pip.conf, requirements.txt)",
+    )
+    mode_group.add_argument(
+        "--imports",
+        action="store_true",
+        help=(
+            "Export import facts as JSON (read-only, never a gate): every import site "
+            "with its module, line, bindings, references, re-exports and attribute "
+            "accesses, plus the files that could not be parsed. Always writes one JSON "
+            "document to stdout (status goes to stderr); --format is not consulted."
+        ),
     )
 
     # Target path (required)
@@ -1950,7 +2050,8 @@ Examples:
             "severity=<critical|high|moderate|low|info> trips when any finding is "
             "at or above that level on the shared severity ladder; count=<N> trips "
             "when the total number of findings exceeds N. Additive to the default "
-            "gate (unused imports / validation errors still gate on their own)."
+            "gate (unused imports / validation errors still gate on their own). "
+            "Inert in --imports mode, which reports facts, not findings."
         ),
     )
     parser.add_argument(
@@ -1963,6 +2064,17 @@ Examples:
             "--rule pinned-versions:warn. SEVERITY is error, warn, or off; "
             "takes precedence over the .dependably rules map. Applies in "
             "--validate mode (inert in --check/--cleanup)."
+        ),
+    )
+    parser.add_argument(
+        "--modules",
+        metavar="A,B,C",
+        default=None,
+        help=(
+            "In --imports mode, emit only the sites whose top-level module is named "
+            "(comma-separated). An emission filter for large trees: every scanned file "
+            "is still listed and the facts of a kept site are unchanged. Inert in "
+            "--check/--cleanup/--validate."
         ),
     )
     parser.add_argument(
@@ -2008,6 +2120,21 @@ def _run_validate(
         fail_on=fail_on,
         rule_overrides=rule_overrides,
     )
+    return exit_code
+
+
+def _run_imports(args: argparse.Namespace, modules: Optional[Set[str]] = None) -> int:
+    """Dispatch --imports to the import-facts module (lazy import).
+
+    Facts are not findings: this mode emits a sibling document type (see
+    ``import_facts``) and is never a gate -- ``--fail-on`` is inert here, and an
+    unanalyzable file is reported in the document rather than failing the run.
+    """
+    try:
+        from import_facts import run_imports
+    except ImportError:  # pragma: no cover - installed wheel (src.import_facts)
+        from .import_facts import run_imports
+    exit_code: int = run_imports(args.target, recursive=args.recursive, modules=modules, verbose=args.verbose)
     return exit_code
 
 
@@ -2070,9 +2197,12 @@ def main() -> int:
         try:
             fail_on_rules = parse_fail_on(args.fail_on or [])
             rule_overrides = parse_rule_overrides(args.rule or [])
+            modules = parse_modules(args.modules)
         except ValueError as exc:
             parser.error(str(exc))
 
+        if args.imports:
+            return _run_imports(args, modules)
         if args.validate:
             return _run_validate(
                 args.target, args.verbose, args.config, args.format, fail_on_rules, args.recursive, rule_overrides

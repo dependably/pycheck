@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""Import facts (``--imports``): a read-only export of what Python code imports.
+
+``--check`` already computes, per file, which imports exist and whether each
+bound name is referenced -- that is how it finds unused imports. This module
+exports those same facts as *data for other tools*, instead of turning them into
+findings.
+
+**Facts are not findings.** An import site has no severity: "yaml is imported on
+line 3" is not a problem to fix, so forcing it into the shared envelope's
+``findings`` array would be a lie (and would let ``--fail-on`` gate CI on it).
+``--imports`` therefore emits a SIBLING document type: the same Dependably
+envelope identity (``tool`` / ``toolVersion`` / ``schemaVersion`` / ``target`` /
+``summary``), with ``findings`` replaced by ``imports`` and an explicit
+``documentType`` discriminator so a consumer never has to infer the payload from
+whichever key happens to be present.
+
+**Scope.** Python language facts only. This module knows nothing about
+distributions, package managers, purls or vulnerabilities: mapping an import
+name to the distribution that ships it (``PyYAML`` -> ``yaml``) needs installed
+metadata and belongs to the consumer, not here.
+
+**``unanalyzable`` is load-bearing.** A file that could not be read or parsed is
+reported with a reason, never silently skipped -- "nothing imports X" is only
+evidence when the search actually ran over every file. A directory scan that
+hits an unparseable file still succeeds and reports every other file. The same
+goes for whole DIRECTORIES the walk could not list or would not follow: they are
+reported with ``kind: "directory"`` rather than quietly dropping everything
+inside them.
+
+**What ``attributes`` does not cover.** It records attribute chains accessed on
+the BOUND NAME (``yaml.load``, ``google.genai.Client``). A method called on an
+INSTANCE of an imported class -- ``BeautifulSoup(html).find_all(...)``, or the
+far commoner ``soup = BeautifulSoup(html)`` then ``soup.find_all(...)`` -- is
+deliberately not recorded: knowing ``find_all`` belongs to ``bs4`` needs type
+inference, and a facts tool must not guess. So an empty or partial
+``attributes`` is opaque, not a negative: it means "no attribute access on the
+binding was observed", never "that symbol is unused". The import site itself is
+still reported, which is the fact a consumer can rely on.
+"""
+
+import ast
+import sys
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+try:  # flat layout (src/ on sys.path)
+    from checker import (
+        EXIT_OK,
+        SCHEMA_VERSION,
+        TOOL_NAME,
+        __version__,
+        _cast_type_arg,
+        _collect_cast_aliases,
+        _forward_ref_names,
+        display_path,
+        discover_python_files,
+        emit_json,
+        scoped_import_usage,
+    )
+except ImportError:  # pragma: no cover - installed wheel layout (src.checker)
+    from .checker import (
+        EXIT_OK,
+        SCHEMA_VERSION,
+        TOOL_NAME,
+        __version__,
+        _cast_type_arg,
+        _collect_cast_aliases,
+        _forward_ref_names,
+        display_path,
+        discover_python_files,
+        emit_json,
+        scoped_import_usage,
+    )
+
+# Discriminates this document from the shared ``findings`` envelope. A document
+# without the key is the findings document (schema 1.0 predates the split).
+DOCUMENT_TYPE = "imports"
+
+# ``kind`` values: the statement shape an import site came from.
+KIND_IMPORT = "import"  # import a.b.c [as x]
+KIND_FROM_IMPORT = "from-import"  # from a.b import c [as x]
+KIND_DYNAMIC = "dynamic"  # importlib.import_module("a") / __import__("a")
+
+# Callables treated as a dynamic import when handed a literal string.
+_DYNAMIC_CALLS = frozenset({"import_module", "__import__"})
+
+# ``kind`` values for an ``unanalyzable`` entry: what the scan could not read.
+KIND_FILE = "file"
+KIND_DIRECTORY = "directory"
+
+# A site plus its sort key: (statement line, position within the statement,
+# kind, qualified). The key is interpreter-independent -- see collect_file_facts.
+_OrderedSite = Tuple[Tuple[int, int, str, str], Dict[str, Any]]
+
+# An import under one of these is reported ``conditional``: real evidence, but
+# the shape an OPTIONAL dependency is used with. ``TryStar`` only exists on 3.11+.
+_CONDITIONAL_NODES: Tuple[type, ...] = tuple(
+    node for node in (ast.If, ast.Try, getattr(ast, "TryStar", None)) if node is not None
+)
+
+
+class _ReferenceCollector(ast.NodeVisitor):
+    """Collect per-name usage facts from one module's AST.
+
+    Three sets, deliberately kept apart (a consumer that wants "used at all"
+    takes the union; one that wants "the code actually reads it" does not):
+
+    * ``loads`` -- names read anywhere, including inside string forward-reference
+      annotations (``def f(x: "Loader")``) and ``typing.cast("Loader", x)``,
+      which are invisible to a scanner that masks string literals.
+    * ``attributes`` -- the dotted chains accessed on a bound name (``yaml.load``
+      -> ``{"yaml": {"load"}}``, ``google.genai.Client`` ->
+      ``{"google": {"genai.Client"}}``), which is what answers symbol-level
+      questions.
+    * ``exported`` -- names listed in ``__all__``; a re-export, NOT a reference.
+    """
+
+    def __init__(self, cast_names: Set[str]) -> None:
+        self.loads: Set[str] = set()
+        self.attributes: Dict[str, Set[str]] = {}
+        self.exported: Set[str] = set()
+        self._cast_names = cast_names
+        # Attribute nodes already covered by a longer chain (see _record_chain).
+        self._consumed: Set[int] = set()
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self.loads.add(node.id)
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if id(node) not in self._consumed:
+            self._record_chain(node)
+        self.generic_visit(node)
+
+    def _record_chain(self, node: ast.Attribute) -> None:
+        """Record the whole dotted chain accessed on a bound name.
+
+        ``yaml.load`` -> ``load``, but ``google.genai.Client`` ->
+        ``genai.Client`` and ``a.b.c.run`` -> ``b.c.run``. Truncating to the
+        first segment answers no symbol-level question for a dotted or namespace
+        module: ``genai`` is part of the module path, not a symbol. A consumer
+        that matched a distribution to ``qualified`` (``google.genai``) strips
+        that prefix and is left with ``Client``.
+
+        Only the maximal chain is kept -- its prefixes are marked consumed, so
+        ``google.genai.Client`` does not also record ``genai``. A chain running
+        through a call or a subscript (``a.b(x).c``, ``a.b[0].c``) ends there:
+        what ``c`` belongs to is a question about a value, not about the import.
+        """
+        parts: List[str] = []
+        chain: List[int] = []
+        current: ast.expr = node
+        while isinstance(current, ast.Attribute):
+            parts.append(current.attr)
+            chain.append(id(current))
+            current = current.value
+        if not isinstance(current, ast.Name) or not isinstance(current.ctx, ast.Load):
+            return
+        self._consumed.update(chain)
+        self.attributes.setdefault(current.id, set()).add(".".join(reversed(parts)))
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self._string_annotation(node.annotation)
+        if isinstance(node.target, ast.Name) and node.target.id == "__all__" and node.value is not None:
+            self._all_exports(node.value)
+        self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg) -> None:
+        if node.annotation is not None:
+            self._string_annotation(node.annotation)
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        if node.returns is not None:
+            self._string_annotation(node.returns)
+        self.generic_visit(node)
+
+    visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+
+    def visit_Call(self, node: ast.Call) -> None:
+        type_arg = _cast_type_arg(node, self._cast_names)
+        if type_arg is not None:
+            self._string_annotation(type_arg)
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+            self._all_exports(node.value)
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if isinstance(node.target, ast.Name) and node.target.id == "__all__":
+            self._all_exports(node.value)
+        self.generic_visit(node)
+
+    def _string_annotation(self, annotation: ast.expr) -> None:
+        for sub in ast.walk(annotation):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                self.loads.update(_forward_ref_names(sub.value))
+
+    def _all_exports(self, value: ast.expr) -> None:
+        if isinstance(value, (ast.List, ast.Tuple)):
+            for elt in value.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    self.exported.add(elt.value)
+
+
+class _Usage:
+    """Name-level facts for one parsed module, plus the scope-resolution index."""
+
+    def __init__(self, tree: ast.AST) -> None:
+        collector = _ReferenceCollector(_collect_cast_aliases(tree))
+        collector.visit(tree)
+        self.loads = collector.loads
+        self.attributes = collector.attributes
+        self.exported = collector.exported
+        try:
+            used_keys, protected = scoped_import_usage(tree)
+        except Exception:  # pragma: no cover - defensive: never worse than flat
+            used_keys, protected = set(), set()
+        self.used_keys: Set[Tuple[int, str]] = used_keys
+        # ``__all__`` entries land in the scope model's ``protected`` set too.
+        # A re-export is a separate fact from a reference, so drop them here.
+        self.protected: Set[str] = protected - self.exported
+
+    def referenced(self, name: str, statement_line: int, scope_aware: bool = True) -> bool:
+        """Whether ``name``, bound by the import on ``statement_line``, is read.
+
+        The same two-pass analysis ``--check`` uses: a flat "loaded somewhere"
+        pass refined by Python's scoping rules, so a name shadowed by a
+        parameter in an unrelated scope is not counted as a reference to the
+        import. A dynamic import binds through an assignment the scope model
+        does not attribute to an import statement, so it stays on the flat pass
+        (``scope_aware=False``).
+        """
+        if name not in self.loads:
+            return False
+        if not scope_aware:
+            return True
+        return (statement_line, name) in self.used_keys or name in self.protected
+
+    def attributes_of(self, names: List[str]) -> List[str]:
+        """Sorted attribute chains accessed on any of ``names``.
+
+        ``yaml.load`` -> ``load``; ``google.genai.Client`` -> ``genai.Client``.
+        An attribute reached through a call or subscript is NOT here -- see
+        :func:`_ReferenceCollector._record_chain`; absence means "not observed as
+        an attribute access on the binding", never "not used".
+        """
+        found: Set[str] = set()
+        for name in names:
+            found.update(self.attributes.get(name, set()))
+        return sorted(found)
+
+
+def _alias_line(node: ast.stmt, alias: ast.alias) -> int:
+    """The physical line one import name sits on (3.9 has no per-alias lineno)."""
+    return getattr(alias, "lineno", None) or node.lineno
+
+
+def _split_module(dotted: str) -> Tuple[str, str]:
+    """``(top-level, first-two-segments)`` for a dotted module path.
+
+    ``qualified`` equals ``module`` when the path has a single segment. A bare
+    top-level name is not enough to attribute a NAMESPACE package
+    (``google-*``, ``opentelemetry-*``), where many distributions share one
+    top-level name, so the two-segment form is reported wherever it exists.
+    """
+    parts = dotted.split(".")
+    if len(parts) == 1:
+        return parts[0], parts[0]
+    return parts[0], ".".join(parts[:2])
+
+
+def _site(
+    *,
+    module: str,
+    qualified: str,
+    line: int,
+    kind: str,
+    relative: bool,
+    conditional: bool,
+    bindings: List[str],
+    reexported: List[str],
+    usage: _Usage,
+    statement_line: int,
+    scope_aware: bool = True,
+) -> Dict[str, Any]:
+    """Assemble one import-site object (key order is the documented shape)."""
+    return {
+        "module": module,
+        "qualified": qualified,
+        "line": line,
+        "kind": kind,
+        "relative": relative,
+        "conditional": conditional,
+        "bindings": bindings,
+        "referenced": [n for n in bindings if usage.referenced(n, statement_line, scope_aware)],
+        "reexported": reexported,
+        "attributes": usage.attributes_of(bindings),
+    }
+
+
+def _plain_import_sites(node: ast.Import, conditional: bool, usage: _Usage) -> List["_OrderedSite"]:
+    """One site per alias of ``import a.b [as x], c``: each names its own module."""
+    sites = []
+    for index, alias in enumerate(node.names):
+        module, qualified = _split_module(alias.name)
+        bound = alias.asname or module
+        sites.append(
+            (
+                (node.lineno, index, KIND_IMPORT, qualified),
+                _site(
+                    module=module,
+                    qualified=qualified,
+                    line=_alias_line(node, alias),
+                    kind=KIND_IMPORT,
+                    relative=False,
+                    conditional=conditional,
+                    bindings=[bound],
+                    # PEP 484 redundant alias: ``import mod as mod`` is a re-export.
+                    reexported=_reexported(bound, alias.asname == alias.name, usage),
+                    usage=usage,
+                    statement_line=node.lineno,
+                ),
+            )
+        )
+    return sites
+
+
+def _from_import_sites(node: ast.ImportFrom, conditional: bool, usage: _Usage) -> List["_OrderedSite"]:
+    """One site per imported name of ``from a.b import c, d``.
+
+    Splitting per name is what makes ``qualified`` well defined: with a bare
+    source module the second segment can only come from the import side
+    (``from google import genai`` -> ``google.genai``), and a statement naming
+    two of them has two different qualified forms.
+    """
+    source = "." * node.level + (node.module or "")
+    relative = node.level > 0
+    sites = []
+    for index, alias in enumerate(node.names):
+        module, qualified = (source, source) if relative else _split_module(source)
+        if not relative and alias.name != "*" and module == qualified:
+            # Bare source: the second segment comes from the import side.
+            qualified = f"{source}.{alias.name}"
+        bound = alias.asname or alias.name
+        sites.append(
+            (
+                (node.lineno, index, KIND_FROM_IMPORT, qualified),
+                _site(
+                    module=module,
+                    qualified=qualified,
+                    line=_alias_line(node, alias),
+                    kind=KIND_FROM_IMPORT,
+                    relative=relative,
+                    conditional=conditional,
+                    bindings=[bound],
+                    # PEP 484 redundant alias: ``from m import X as X`` is a re-export.
+                    reexported=_reexported(bound, alias.asname == alias.name, usage),
+                    usage=usage,
+                    statement_line=node.lineno,
+                ),
+            )
+        )
+    return sites
+
+
+def _reexported(bound: str, redundant_alias: bool, usage: _Usage) -> List[str]:
+    """``[bound]`` when the name is re-exported, else ``[]``.
+
+    Two independent declarations of a public re-export: membership in
+    ``__all__``, and the PEP 484 redundant alias (``from m import X as X``)
+    that ruff/mypy/pyright already honour. Kept out of ``referenced``: they are
+    different facts, and a consumer wanting "used at all" unions the two.
+    """
+    return [bound] if redundant_alias or bound in usage.exported else []
+
+
+def _dynamic_module(node: ast.Call) -> Optional[str]:
+    """The literal module name of ``import_module("a")`` / ``__import__("a")``.
+
+    ``None`` when this is not a dynamic import, or when its argument is not a
+    literal string -- there is no module name to report, and inventing one is
+    worse than reporting nothing (the file still appears as analyzed).
+    """
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        called = func.attr
+    elif isinstance(func, ast.Name):
+        called = func.id
+    else:
+        return None
+    if called not in _DYNAMIC_CALLS or not node.args:
+        return None
+    arg = node.args[0]
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        return arg.value
+    return None
+
+
+def _dynamic_site(
+    node: ast.Call, conditional: bool, usage: _Usage, bound_by: Dict[int, List[str]]
+) -> Optional["_OrderedSite"]:
+    """One site for a dynamic import; ``bindings`` is empty when nothing is assigned."""
+    dotted = _dynamic_module(node)
+    if dotted is None:
+        return None
+    relative = dotted.startswith(".")
+    module, qualified = (dotted, dotted) if relative else _split_module(dotted)
+    bindings = bound_by.get(id(node), [])
+    return (
+        (node.lineno, node.col_offset, KIND_DYNAMIC, qualified),
+        _site(
+            module=module,
+            qualified=qualified,
+            line=node.lineno,
+            kind=KIND_DYNAMIC,
+            relative=relative,
+            conditional=conditional,
+            bindings=bindings,
+            reexported=[b for b in bindings if b in usage.exported],
+            usage=usage,
+            statement_line=node.lineno,
+            scope_aware=False,
+        ),
+    )
+
+
+def _dynamic_bindings(tree: ast.AST) -> Dict[int, List[str]]:
+    """Map each assigned call node to the names the assignment binds to it."""
+    bound: Dict[int, List[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        value = node.value
+        if not isinstance(value, ast.Call):
+            continue
+        targets = list(node.targets) if isinstance(node, ast.Assign) else [node.target]
+        names = [t.id for t in targets if isinstance(t, ast.Name)]
+        if names:
+            bound.setdefault(id(value), []).extend(names)
+    return bound
+
+
+def _collect_import_nodes(node: ast.AST, conditional: bool, acc: List[Tuple[ast.AST, bool]]) -> None:
+    """Depth-first collect of import statements/calls, tracking try/if nesting."""
+    if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call)):
+        acc.append((node, conditional))
+    inner = conditional or isinstance(node, _CONDITIONAL_NODES)
+    for child in ast.iter_child_nodes(node):
+        _collect_import_nodes(child, inner, acc)
+
+
+def collect_file_facts(tree: ast.AST) -> List[Dict[str, Any]]:
+    """Every import site in one parsed module, in a deterministic order.
+
+    Sites come out in SOURCE order, keyed by the statement's own line and the
+    position of the name within that statement -- never by the reported
+    ``line``. Both parts are the same on every supported interpreter, whereas
+    ``line`` is not: Python 3.9 has no per-alias position info, so every name of
+    a multi-line ``from x import (a, b, c)`` reports the statement's opening
+    line there. Sorting on that would make the ARRAY ORDER differ between 3.9
+    and 3.10+ for the same file, which is not a difference a consumer diffing
+    two documents should have to absorb.
+    """
+    usage = _Usage(tree)
+    bound_by = _dynamic_bindings(tree)
+    nodes: List[Tuple[ast.AST, bool]] = []
+    _collect_import_nodes(tree, False, nodes)
+
+    ordered: List[_OrderedSite] = []
+    for node, conditional in nodes:
+        if isinstance(node, ast.Import):
+            ordered.extend(_plain_import_sites(node, conditional, usage))
+        elif isinstance(node, ast.ImportFrom):
+            ordered.extend(_from_import_sites(node, conditional, usage))
+        elif isinstance(node, ast.Call):
+            dynamic = _dynamic_site(node, conditional, usage, bound_by)
+            if dynamic is not None:
+                ordered.append(dynamic)
+    ordered.sort(key=lambda pair: pair[0])
+    return [site for _, site in ordered]
+
+
+def _read_source(file_path: Path) -> str:
+    """Read a file as text, UTF-8 with the same latin-1 fallback ``--check`` uses."""
+    try:
+        with open(file_path, "r", encoding="utf-8", newline="") as handle:
+            return handle.read()
+    except UnicodeDecodeError:
+        with open(file_path, "r", encoding="latin-1", newline="") as handle:
+            return handle.read()
+
+
+def analyze_file(file_path: Path) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """``(sites, None)`` for an analyzed file, ``(None, reason)`` for an unanalyzable one.
+
+    Three guarded steps, each with its own reason, because a consumer that sees
+    a file in ``unanalyzable`` should be able to tell how far the tool got:
+    ``unreadable:`` (I/O), ``syntax error:`` / ``parse error:`` (``ast.parse``),
+    and ``analysis error:`` (the fact extraction itself -- a file can parse and
+    still be too deeply nested to walk). The extraction is INSIDE the guard on
+    purpose: raising past this function would break its own contract, and the
+    caller's last-resort handler would have to describe a failure it cannot see.
+
+    The reason never embeds an absolute path or anything else machine-specific:
+    the same tree must produce the same document on any machine.
+    """
+    try:
+        # latin-1 decodes any byte string, so a read only fails on I/O.
+        source = _read_source(file_path)
+    except OSError as exc:
+        return None, f"unreadable: {exc.strerror or type(exc).__name__}"
+    try:
+        tree = ast.parse(source, filename=str(file_path))
+    except SyntaxError as exc:
+        where = f" (line {exc.lineno})" if exc.lineno else ""
+        return None, f"syntax error: {exc.msg}{where}"
+    except (ValueError, RecursionError, MemoryError) as exc:
+        # e.g. a source string containing null bytes, or pathological nesting.
+        return None, f"parse error: {type(exc).__name__}"
+    try:
+        return collect_file_facts(tree), None
+    except (RecursionError, MemoryError) as exc:
+        # A parseable file can still be too deep to walk (a 600-branch if/elif
+        # chain nests 600 AST levels). Never let that become "imports nothing".
+        return None, f"analysis error: {type(exc).__name__}"
+
+
+def _discover(target: Path, recursive: bool, on_skip: Optional[Callable[[Path, str], None]] = None) -> List[Path]:
+    """Files to scan: an explicitly named file whatever its suffix, else the tree.
+
+    A directory scan picks up ``.py``/``.pyw`` and skips the same hidden and
+    vendored directories ``--check`` skips. A file named on the command line is
+    read as asked -- silently skipping it would leave the consumer unable to
+    tell that nothing was searched. ``on_skip`` receives every directory the
+    walk could not or would not look inside, so the gap reaches the document.
+    """
+    resolved = target.resolve()
+    if resolved.is_dir():
+        # Annotated: the flat/wheel import shim above is untyped to mypy.
+        found: List[Path] = discover_python_files(resolved, recursive, on_skip)
+        return found
+    return [resolved]
+
+
+def collect_imports(target: Path, recursive: bool = True) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+    """Scan ``target`` and return ``(analyzed files, unanalyzable paths)``.
+
+    Every path the scan reached appears in exactly one of the two lists: an
+    analyzed file with zero imports is still listed (with an empty ``sites``),
+    because "this file was searched and imports nothing" and "this file was
+    never searched" are different facts to the consumer.
+
+    A DIRECTORY the walk could not list, or would not follow (a symlink), lands
+    in the second list too, with ``kind: "directory"``. Without it those files
+    would vanish from both lists -- the consumer would see no import of what
+    they contain and could read that as a negative, which is the one conclusion
+    this document exists to prevent.
+    """
+    analyzed: List[Dict[str, Any]] = []
+    unanalyzable: List[Dict[str, str]] = []
+
+    def skipped(path: Path, reason: str) -> None:
+        unanalyzable.append({"file": display_path(path), "kind": KIND_DIRECTORY, "reason": reason})
+
+    for file_path in _discover(target, recursive, skipped):
+        try:
+            sites, reason = analyze_file(file_path)
+        except Exception as exc:  # pragma: no cover - defensive: report, never abort
+            sites, reason = None, f"error: {type(exc).__name__}"
+        if reason is not None:
+            unanalyzable.append({"file": display_path(file_path), "kind": KIND_FILE, "reason": reason})
+        else:
+            analyzed.append({"file": display_path(file_path), "sites": sites})
+    # Skipped directories arrive in walk order; sort so the document does not
+    # depend on filesystem iteration order.
+    unanalyzable.sort(key=lambda entry: entry["file"])
+    return analyzed, unanalyzable
+
+
+def filter_modules(analyzed: List[Dict[str, Any]], modules: Set[str]) -> List[Dict[str, Any]]:
+    """Keep only the sites whose top-level ``module`` is named in ``modules``.
+
+    An emission filter, not an analysis one: every scanned file still appears
+    (possibly with no sites), and a kept site's facts are untouched.
+    """
+    return [
+        {"file": entry["file"], "sites": [s for s in entry["sites"] if s["module"].split(".")[0] in modules]}
+        for entry in analyzed
+    ]
+
+
+def build_imports_report(
+    target: Any,
+    analyzed: List[Dict[str, Any]],
+    unanalyzable: List[Dict[str, str]],
+    exit_code: int,
+) -> Dict[str, Any]:
+    """Assemble the imports document: the shared envelope with a facts payload.
+
+    The identity fields match the findings envelope exactly (``tool`` /
+    ``toolVersion`` / ``schemaVersion`` / ``target`` / ``summary``) so one
+    consumer parses both; ``documentType`` says which payload follows.
+    ``summary.imports`` counts the sites actually emitted (so it always matches
+    the document, filtered or not -- ``--modules`` lowers it while leaving
+    ``scanned``/``analyzed`` alone) and ``summary.unanalyzable`` counts the
+    ``unanalyzable`` entries, files and directories alike: a consumer must be
+    able to see that a negative rests on an incomplete search without walking
+    the array. ``summary.scanned`` is every path reached, so
+    ``scanned == analyzed + unanalyzable`` always holds.
+    """
+    emitted = sum(len(entry["sites"]) for entry in analyzed)
+    return {
+        "tool": TOOL_NAME,
+        "toolVersion": __version__,
+        "schemaVersion": SCHEMA_VERSION,
+        "documentType": DOCUMENT_TYPE,
+        "target": str(target),
+        "summary": {
+            "scanned": len(analyzed) + len(unanalyzable),
+            "analyzed": len(analyzed),
+            "unanalyzable": len(unanalyzable),
+            "imports": emitted,
+            "exitCode": exit_code,
+        },
+        "imports": analyzed,
+        "unanalyzable": unanalyzable,
+    }
+
+
+def run_imports(
+    target: Path,
+    recursive: bool = True,
+    modules: Optional[Set[str]] = None,
+    verbose: bool = False,
+) -> int:
+    """Run ``--imports`` and write one JSON document to stdout.
+
+    This is a report, not a gate: it exits 0 whenever the scan ran, including
+    when some files were unanalyzable -- those are reported, not failures.
+    """
+    if verbose:
+        # stdout carries only the document; status goes to stderr.
+        print(f"Collecting import facts under: {target}", file=sys.stderr)
+    analyzed, unanalyzable = collect_imports(target, recursive)
+    if modules:
+        analyzed = filter_modules(analyzed, modules)
+    if verbose:
+        print(f"Analyzed {len(analyzed)} file(s); {len(unanalyzable)} unanalyzable", file=sys.stderr)
+    exit_code: int = EXIT_OK
+    emit_json(build_imports_report(target, analyzed, unanalyzable, exit_code))
+    return exit_code
