@@ -19,8 +19,6 @@
 #   REGISTRY_USER         (optional) twine username; defaults to __token__
 #   dependencyTrack_url   Dependency-Track base URL
 #   dependencyTrack_token DT API key with BOM_UPLOAD + PROJECT_CREATION_UPLOAD
-#   SNYK_TOKEN            Snyk Code (SAST) token — set UNPROTECTED + masked so
-#                         merge-request pipelines (unprotected branches) can scan
 #   SONAR_TOKEN           SonarQube analysis token (masked)
 #   SONAR_HOST_URL        SonarQube server base URL
 
@@ -33,7 +31,7 @@
 # state. Auth is the standard DOCKER_AUTH_CONFIG variable the executor already uses.
 #
 # Only the Docker Hub *library* images are routed here. The digest-pinned
-# third-party scanner images (trufflehog, snyk, sonar-scanner) still reference
+# third-party scanner images (trufflehog, sonar-scanner) still reference
 # docker.io and remain exposed to the same cache dependency; they are left alone
 # because they currently resolve and changing them is a separate, larger change.
 variables:
@@ -179,24 +177,6 @@ secret-scan-deep:
     GIT_STRATEGY: clone
   script:
     - trufflehog git file://. --exclude-paths=.trufflehog-exclude --fail
-
-# Snyk Code (SAST) — static analysis of the source for security bugs, using the
-# pinned-by-digest snyk/snyk image (same image the sibling pipelines use). This
-# is the project's FIRST Snyk run, so it's deliberately advisory: allow_failure
-# lets findings surface without blocking merges until they're triaged. Once
-# reviewed, flip allow_failure to false to make it a hard gate. The `rules` keep
-# the job out of the pipeline until SNYK_TOKEN exists (set UNPROTECTED + masked,
-# so merge-request pipelines on unprotected branches can read it).
-snyk-code:
-  stage: test
-  image:
-    name: snyk/snyk:linux@sha256:aeb296d943659dccbc7464340bb8741f6e11999cd99644dc92e6d315d6eda3f4
-    entrypoint: [""]
-  allow_failure: true
-  rules:
-    - if: '$SNYK_TOKEN'
-  script:
-    - snyk code test --severity-threshold=high
 
 # SonarQube analysis (quality + coverage). Uses the pinned sonar-scanner-cli
 # image; configuration lives in sonar-project.properties. The scanner reads
