@@ -28,6 +28,18 @@ goes for whole DIRECTORIES the walk could not list or would not follow: they are
 reported with ``kind: "directory"`` rather than quietly dropping everything
 inside them.
 
+**Reaching a module without naming it.** ``getattr``/``setattr``/``delattr``,
+a ``globals()``/``locals()``/``vars()`` subscript, ``exec``/``eval`` and a
+COMPUTED ``import_module``/``__import__`` all reach a module's contents without
+an import statement naming them, and the AST sees every one of them. Each file
+entry carries them in ``dynamicResolution``, with the HANDLE the shape names
+(``getattr(yaml.loader, x)`` -> ``yaml`` + ``loader``) or an explicit
+``handle: null`` where it names none -- a consumer attributes these per handle,
+so a bare "this file does dynamic things" flag would be almost useless, and
+"names nothing" is a different fact from "not present". The list is per FILE and
+joined by NAME: a record is not an import site, and the handle may have been
+bound by a different site of the same file.
+
 **What ``attributes`` does not cover.** It records attribute chains accessed on
 the BOUND NAME (``yaml.load``, ``google.genai.Client``). A method called on an
 INSTANCE of an imported class -- ``BeautifulSoup(html).find_all(...)``, or the
@@ -85,6 +97,23 @@ KIND_DYNAMIC = "dynamic"  # importlib.import_module("a") / __import__("a")
 # Callables treated as a dynamic import when handed a literal string.
 _DYNAMIC_CALLS = frozenset({"import_module", "__import__"})
 
+# ``dynamicResolution`` kinds: the callable AS THE SOURCE SPELLS IT, so the
+# document reports the shape that is there rather than a category invented here.
+# Attribute access built from a string (``getattr`` and friends) may be spelled
+# as a method call -- ``monkeypatch.setattr(yaml.loader, "Loader", stub)`` is the
+# common pytest idiom -- so the receiver is ignored and the HANDLE is read off
+# the first argument. The others are matched only as a bare-name call: a
+# ``df.eval(...)`` or ``obj.vars()`` is somebody else's method, and reporting it
+# would name a handle that has nothing to do with an import.
+_ATTRIBUTE_CALLS = frozenset({"getattr", "setattr", "delattr"})
+_NAMESPACE_CALLS = frozenset({"globals", "locals", "vars"})
+_EVAL_CALLS = frozenset({"exec", "eval"})
+
+# A dynamic-resolution record plus its sort key: (line, column, kind, handle,
+# attribute). The column never reaches the document; it only keeps two records
+# on one line in source order, on every interpreter.
+_OrderedResolution = Tuple[Tuple[int, int, str, str, str], Dict[str, Any]]
+
 # ``kind`` values for an ``unanalyzable`` entry: what the scan could not read.
 KIND_FILE = "file"
 KIND_DIRECTORY = "directory"
@@ -109,6 +138,12 @@ class _ReferenceCollector(ast.NodeVisitor):
     * ``loads`` -- names read anywhere, including inside string forward-reference
       annotations (``def f(x: "Loader")``) and ``typing.cast("Loader", x)``,
       which are invisible to a scanner that masks string literals.
+    * ``bare_loads`` -- names read WITHOUT being the base of an attribute chain
+      (``register(yaml)``, not ``yaml.load(...)``). A bare read hands the whole
+      module object to something else, so it reaches anything in it; the
+      attribute chains alone cannot show it, because they record the access and
+      not the read. String forward references are deliberately NOT bare reads:
+      an annotation names one symbol, it does not pass the module anywhere.
     * ``attributes`` -- the dotted chains accessed on a bound name (``yaml.load``
       -> ``{"yaml": {"load"}}``, ``google.genai.Client`` ->
       ``{"google": {"genai.Client"}}``), which is what answers symbol-level
@@ -118,15 +153,23 @@ class _ReferenceCollector(ast.NodeVisitor):
 
     def __init__(self, cast_names: Set[str]) -> None:
         self.loads: Set[str] = set()
+        self.bare_loads: Set[str] = set()
         self.attributes: Dict[str, Set[str]] = {}
         self.exported: Set[str] = set()
         self._cast_names = cast_names
         # Attribute nodes already covered by a longer chain (see _record_chain).
         self._consumed: Set[int] = set()
+        # Name nodes that are the base of a recorded chain, so a read of them is
+        # an attribute access rather than a bare read. Filled by _record_chain,
+        # which always runs on the outermost Attribute BEFORE the walk descends
+        # to the base Name -- parent before child, so the mark is in place.
+        self._chain_bases: Set[int] = set()
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
             self.loads.add(node.id)
+            if id(node) not in self._chain_bases:
+                self.bare_loads.add(node.id)
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
@@ -159,6 +202,7 @@ class _ReferenceCollector(ast.NodeVisitor):
         if not isinstance(current, ast.Name) or not isinstance(current.ctx, ast.Load):
             return
         self._consumed.update(chain)
+        self._chain_bases.add(id(current))
         self.attributes.setdefault(current.id, set()).add(".".join(reversed(parts)))
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
@@ -214,6 +258,7 @@ class _Usage:
         collector = _ReferenceCollector(_collect_cast_aliases(tree))
         collector.visit(tree)
         self.loads = collector.loads
+        self.bare_loads = collector.bare_loads
         self.attributes = collector.attributes
         self.exported = collector.exported
         try:
@@ -240,6 +285,16 @@ class _Usage:
         if not scope_aware:
             return True
         return (statement_line, name) in self.used_keys or name in self.protected
+
+    def bare_use(self, name: str, statement_line: int, scope_aware: bool = True) -> bool:
+        """Whether ``name`` is ever read WITHOUT being the base of an attribute chain.
+
+        Always a subset of :meth:`referenced` -- the same scope resolution
+        decides whether the read belongs to this import at all, and only then
+        does the shape of the read matter. ``register(yaml)`` is a bare read;
+        ``yaml.load(x)`` is not; a file doing both reports both facts.
+        """
+        return name in self.bare_loads and self.referenced(name, statement_line, scope_aware)
 
     def attributes_of(self, names: List[str]) -> List[str]:
         """Sorted attribute chains accessed on any of ``names``.
@@ -278,6 +333,7 @@ def _site(
     *,
     module: str,
     qualified: str,
+    imported: str,
     line: int,
     kind: str,
     relative: bool,
@@ -288,7 +344,12 @@ def _site(
     statement_line: int,
     scope_aware: bool = True,
 ) -> Dict[str, Any]:
-    """Assemble one import-site object (key order is the documented shape)."""
+    """Assemble one import-site object (key order is the documented shape).
+
+    ``imported`` and ``bareUse`` are appended after the fields the first
+    released shape defined, so an existing consumer sees every key it already
+    reads, unchanged and in the same order.
+    """
     return {
         "module": module,
         "qualified": qualified,
@@ -300,6 +361,8 @@ def _site(
         "referenced": [n for n in bindings if usage.referenced(n, statement_line, scope_aware)],
         "reexported": reexported,
         "attributes": usage.attributes_of(bindings),
+        "imported": imported,
+        "bareUse": [n for n in bindings if usage.bare_use(n, statement_line, scope_aware)],
     }
 
 
@@ -315,6 +378,11 @@ def _plain_import_sites(node: ast.Import, conditional: bool, usage: _Usage) -> L
                 _site(
                     module=module,
                     qualified=qualified,
+                    # The module path as this statement spells it: ``import
+                    # a.b.c`` imports ``a.b.c`` while binding ``a``, and neither
+                    # ``module`` nor the two-segment ``qualified`` keeps the
+                    # tail.
+                    imported=alias.name,
                     line=_alias_line(node, alias),
                     kind=KIND_IMPORT,
                     relative=False,
@@ -353,6 +421,11 @@ def _from_import_sites(node: ast.ImportFrom, conditional: bool, usage: _Usage) -
                 _site(
                     module=module,
                     qualified=qualified,
+                    # The SOURCE module's own name for what this binds, which
+                    # an alias otherwise erases: ``from a.b import c as d``
+                    # reports ``c``, and ``qualified`` (``a.b``) cannot carry
+                    # it because ``from a import c as d`` has the same shape.
+                    imported=alias.name,
                     line=_alias_line(node, alias),
                     kind=KIND_FROM_IMPORT,
                     relative=relative,
@@ -379,6 +452,36 @@ def _reexported(bound: str, redundant_alias: bool, usage: _Usage) -> List[str]:
     return [bound] if redundant_alias or bound in usage.exported else []
 
 
+def _called_name(node: ast.Call) -> Tuple[Optional[str], bool]:
+    """``(name, via_attribute)`` for ``f(...)`` / ``x.f(...)``; ``(None, False)`` otherwise."""
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        return func.attr, True
+    if isinstance(func, ast.Name):
+        return func.id, False
+    return None, False
+
+
+def _dotted_handle(expr: ast.expr) -> Optional[Tuple[str, str]]:
+    """``(bound name, dotted remainder)`` for ``yaml`` / ``yaml.loader``, else ``None``.
+
+    The remainder is spelled exactly like an entry in the site's ``attributes``
+    (``yaml.loader`` -> ``"loader"``, a bare ``yaml`` -> ``""``), so a consumer
+    joins the two facts without needing a second grammar. A first argument that
+    is not a plain dotted name -- ``getattr(load(), x)``, ``getattr(self.client,
+    x)`` -- names no import handle and is not reported: what it resolves on is a
+    question about a value.
+    """
+    parts: List[str] = []
+    current: ast.expr = expr
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if not isinstance(current, ast.Name) or not isinstance(current.ctx, ast.Load):
+        return None
+    return current.id, ".".join(reversed(parts))
+
+
 def _dynamic_module(node: ast.Call) -> Optional[str]:
     """The literal module name of ``import_module("a")`` / ``__import__("a")``.
 
@@ -386,13 +489,7 @@ def _dynamic_module(node: ast.Call) -> Optional[str]:
     literal string -- there is no module name to report, and inventing one is
     worse than reporting nothing (the file still appears as analyzed).
     """
-    func = node.func
-    if isinstance(func, ast.Attribute):
-        called = func.attr
-    elif isinstance(func, ast.Name):
-        called = func.id
-    else:
-        return None
+    called, _ = _called_name(node)
     if called not in _DYNAMIC_CALLS or not node.args:
         return None
     arg = node.args[0]
@@ -416,6 +513,8 @@ def _dynamic_site(
         _site(
             module=module,
             qualified=qualified,
+            # The literal argument as written, dotted tail included.
+            imported=dotted,
             line=node.lineno,
             kind=KIND_DYNAMIC,
             relative=relative,
@@ -443,6 +542,107 @@ def _dynamic_bindings(tree: ast.AST) -> Dict[int, List[str]]:
         if names:
             bound.setdefault(id(value), []).extend(names)
     return bound
+
+
+def _record(
+    kind: str, node: ast.expr, handle: Optional[str] = None, attribute: Optional[str] = None
+) -> "_OrderedResolution":
+    """One dynamic-resolution record plus its sort key (key order is documented)."""
+    return (
+        (node.lineno, node.col_offset, kind, handle or "", attribute or ""),
+        {"kind": kind, "handle": handle, "attribute": attribute, "line": node.lineno},
+    )
+
+
+def _attribute_resolution(node: ast.Call, called: str, handles: Set[str]) -> Optional["_OrderedResolution"]:
+    """``getattr``/``setattr``/``delattr`` on a handle this file imported.
+
+    The handle comes from the FIRST ARGUMENT, never from the receiver, so the
+    method spelling (``monkeypatch.setattr(yaml.loader, "Loader", stub)``) is
+    caught and ``getattr(self, name)`` / ``getattr(settings, name)`` are not
+    reported at all: a handle the file never imported implicates no import, and
+    emitting it would invite a consumer to match it against an unrelated one.
+    """
+    if not node.args:
+        return None
+    handle = _dotted_handle(node.args[0])
+    if handle is None or handle[0] not in handles:
+        return None
+    return _record(called, node, handle[0], handle[1] or None)
+
+
+def _call_resolution(node: ast.Call, handles: Set[str]) -> Optional["_OrderedResolution"]:
+    """The dynamic-resolution record for one call, if it is one of the shapes."""
+    called, via_attribute = _called_name(node)
+    if called is None:
+        return None
+    if called in _ATTRIBUTE_CALLS:
+        return _attribute_resolution(node, called, handles)
+    if called in _EVAL_CALLS and not via_attribute:
+        # ``exec``/``eval`` run source this analysis never sees; the handles are
+        # inside a string, so the record names none.
+        return _record(called, node)
+    if called in _DYNAMIC_CALLS and node.args and _dynamic_module(node) is None:
+        # A literal argument is already a ``dynamic`` SITE with a module name; a
+        # computed one has none, and used to be reported nowhere at all.
+        return _record(called, node)
+    return None
+
+
+def _namespace_resolution(node: ast.Subscript, handles: Set[str]) -> Optional["_OrderedResolution"]:
+    """``globals()["x"]`` / ``vars(yaml)["x"]`` -- a name looked up in a namespace dict.
+
+    Only the subscripted form: a bare ``globals()`` handed to something else is
+    a question about a value. No argument means the module's own namespace, so
+    the record names no handle; an argument that is not an imported handle is
+    somebody else's object and is not reported, exactly as for ``getattr``.
+    """
+    call = node.value
+    if not isinstance(call, ast.Call):
+        return None
+    called, via_attribute = _called_name(call)
+    if called is None or called not in _NAMESPACE_CALLS or via_attribute:
+        return None
+    if not call.args:
+        return _record(called, node)
+    handle = _dotted_handle(call.args[0])
+    if handle is None or handle[0] not in handles:
+        return None
+    return _record(called, node, handle[0], handle[1] or None)
+
+
+def collect_dynamic_resolution(tree: ast.AST, sites: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Every dynamic-resolution record in one parsed module, in source order.
+
+    PER FILE, not per site, for two reasons. A record is not an import site: it
+    has no module, and three of the shapes (``globals()[...]``, ``exec``, a
+    computed ``import_module``) name no handle at all, so attaching them to a
+    site would mean either dropping them -- "names nothing" is a fact, and a
+    different one from "not present" -- or repeating every one of them on every
+    site in the file. And a ``getattr`` names a HANDLE, which may well have been
+    bound by a different site of the same file (or by several: two importers of
+    one name, an ``as`` alias); attribution is therefore by NAME, which is a
+    join the consumer makes against ``bindings``, not a containment the document
+    can assert. The file is the smallest scope in which the name is meaningful,
+    so it is the scope the list hangs off.
+
+    ``handles`` is every name bound by an import in this file, star imports
+    excluded (``*`` binds unknowable names, so it can neither confirm nor deny a
+    handle). Records are sorted by position, never by dict iteration, so the
+    document is byte-stable.
+    """
+    handles = {name for site in sites for name in site["bindings"] if name != "*"}
+    ordered: List[_OrderedResolution] = []
+    for node in ast.walk(tree):
+        found: Optional[_OrderedResolution] = None
+        if isinstance(node, ast.Subscript):
+            found = _namespace_resolution(node, handles)
+        elif isinstance(node, ast.Call):
+            found = _call_resolution(node, handles)
+        if found is not None:
+            ordered.append(found)
+    ordered.sort(key=lambda pair: pair[0])
+    return [record for _, record in ordered]
 
 
 def _collect_import_nodes(node: ast.AST, conditional: bool, acc: List[Tuple[ast.AST, bool]]) -> None:
@@ -495,8 +695,12 @@ def _read_source(file_path: Path) -> str:
             return handle.read()
 
 
-def analyze_file(file_path: Path) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
-    """``(sites, None)`` for an analyzed file, ``(None, reason)`` for an unanalyzable one.
+def analyze_file(file_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """``(facts, None)`` for an analyzed file, ``(None, reason)`` for an unanalyzable one.
+
+    ``facts`` is the file's payload minus its path: its ``sites`` and its
+    ``dynamicResolution`` records, both of which the caller copies into the
+    document under the file entry.
 
     Three guarded steps, each with its own reason, because a consumer that sees
     a file in ``unanalyzable`` should be able to tell how far the tool got:
@@ -523,7 +727,8 @@ def analyze_file(file_path: Path) -> Tuple[Optional[List[Dict[str, Any]]], Optio
         # e.g. a source string containing null bytes, or pathological nesting.
         return None, f"parse error: {type(exc).__name__}"
     try:
-        return collect_file_facts(tree), None
+        sites = collect_file_facts(tree)
+        return {"sites": sites, "dynamicResolution": collect_dynamic_resolution(tree, sites)}, None
     except (RecursionError, MemoryError) as exc:
         # A parseable file can still be too deep to walk (a 600-branch if/elif
         # chain nests 600 AST levels). Never let that become "imports nothing".
@@ -569,13 +774,17 @@ def collect_imports(target: Path, recursive: bool = True) -> Tuple[List[Dict[str
 
     for file_path in _discover(target, recursive, skipped):
         try:
-            sites, reason = analyze_file(file_path)
+            facts, reason = analyze_file(file_path)
         except Exception as exc:  # pragma: no cover - defensive: report, never abort
-            sites, reason = None, f"error: {type(exc).__name__}"
-        if reason is not None:
-            unanalyzable.append({"file": display_path(file_path), "kind": KIND_FILE, "reason": reason})
+            facts, reason = None, f"error: {type(exc).__name__}"
+        if facts is None:
+            # A reason always accompanies a missing payload (analyze_file's
+            # contract). The fallback is stated rather than asserted: a file in
+            # neither list is the one outcome this document must never produce.
+            fallback = reason or "analysis error: no facts returned"
+            unanalyzable.append({"file": display_path(file_path), "kind": KIND_FILE, "reason": fallback})
         else:
-            analyzed.append({"file": display_path(file_path), "sites": sites})
+            analyzed.append({"file": display_path(file_path), **facts})
     # Skipped directories arrive in walk order; sort so the document does not
     # depend on filesystem iteration order.
     unanalyzable.sort(key=lambda entry: entry["file"])
@@ -587,9 +796,20 @@ def filter_modules(analyzed: List[Dict[str, Any]], modules: Set[str]) -> List[Di
 
     An emission filter, not an analysis one: every scanned file still appears
     (possibly with no sites), and a kept site's facts are untouched.
+
+    ``dynamicResolution`` is NOT filtered: its records name a binding, not a
+    module, and the handle-less ones (``exec``, ``globals()[...]``) name nothing
+    a module filter could match -- dropping them would turn a filtered view into
+    a quieter one than the facts warrant, which is the direction this document
+    exists to avoid. The records a consumer does not care about simply join
+    against no binding it kept.
     """
     return [
-        {"file": entry["file"], "sites": [s for s in entry["sites"] if s["module"].split(".")[0] in modules]}
+        {
+            "file": entry["file"],
+            "sites": [s for s in entry["sites"] if s["module"].split(".")[0] in modules],
+            "dynamicResolution": entry["dynamicResolution"],
+        }
         for entry in analyzed
     ]
 

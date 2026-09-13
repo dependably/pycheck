@@ -10,6 +10,8 @@ actually ran over every file.
 import ast
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -32,6 +34,7 @@ from import_facts import (  # noqa: E402
     DOCUMENT_TYPE,
     analyze_file,
     build_imports_report,
+    collect_dynamic_resolution,
     collect_file_facts,
     collect_imports,
     filter_modules,
@@ -68,6 +71,33 @@ def one(source):
     found = sites(source)
     assert len(found) == 1, found
     return found[0]
+
+
+def resolutions(source):
+    """Every dynamic-resolution record of a source string, in document order."""
+    tree = ast.parse(source)
+    return collect_dynamic_resolution(tree, collect_file_facts(tree))
+
+
+def other_interpreters():
+    """Interpreters on this machine whose version differs from the running one."""
+    found = []
+    for candidate in ("/usr/bin/python3", "python3.9", "python3.10", "python3.13"):
+        path = candidate if os.path.isabs(candidate) else shutil.which(candidate)
+        if not path or not os.path.exists(path):
+            continue
+        probe = subprocess.run(
+            [path, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+            capture_output=True,
+            text=True,
+        )
+        version = probe.stdout.strip()
+        if probe.returncode == 0 and version and version != "%d.%d" % sys.version_info[:2]:
+            found.append(path)
+    return found
+
+
+CHECKER = str(Path(__file__).resolve().parents[2] / "src" / "checker.py")
 
 
 class TestStatementShapes:
@@ -348,6 +378,266 @@ class TestDynamicImports:
         assert [s for s in sites('factory()("yaml")\n') if s["kind"] == "dynamic"] == []
 
 
+class TestImportedName:
+    """``imported``: the name the SOURCE module gives what the site binds."""
+
+    def test_aliased_dotted_from_import_keeps_the_original_name(self):
+        # The case the field exists for: `qualified` is the module (`a.b`) and
+        # `bindings` is the alias (`d`), so without this the module's own name
+        # for the symbol -- `c` -- is in neither, and a consumer asking "is
+        # a.b.c referenced?" has to re-read the source to find out.
+        site = one("from a.b import c as d\nd()\n")
+        assert site["qualified"] == "a.b"
+        assert site["bindings"] == ["d"]
+        assert site["imported"] == "c"
+
+    def test_aliased_bare_from_import_keeps_the_original_name(self):
+        # Same shape one segment shorter -- which is exactly why `qualified`
+        # cannot carry the answer: `from a import c as d` reports `a.c`.
+        site = one("from a import c as d\nd()\n")
+        assert site["qualified"] == "a.c"
+        assert site["imported"] == "c"
+
+    def test_unaliased_from_import_reports_the_same_name_it_binds(self):
+        site = one("from yaml import safe_load\n")
+        assert site["imported"] == "safe_load"
+        assert site["bindings"] == ["safe_load"]
+
+    def test_star_import(self):
+        assert one("from yaml import *\n")["imported"] == "*"
+
+    def test_relative_from_import(self):
+        site = one("from . import sibling\n")
+        assert site["module"] == "."
+        assert site["imported"] == "sibling"
+
+    def test_plain_import_reports_the_whole_dotted_path(self):
+        # `import a.b.c` binds `a` and `qualified` stops at `a.b`, so the tail
+        # was unrecoverable too.
+        site = one("import a.b.c\n")
+        assert site["imported"] == "a.b.c"
+        assert site["bindings"] == ["a"]
+
+    def test_aliased_plain_import(self):
+        site = one("import numpy as np\nnp.array(1)\n")
+        assert site["imported"] == "numpy"
+        assert site["bindings"] == ["np"]
+
+    def test_dynamic_import_reports_the_literal(self):
+        found = sites('import importlib\nmod = importlib.import_module("acme.plugin")\n')
+        dynamic = [s for s in found if s["kind"] == "dynamic"][0]
+        assert dynamic["imported"] == "acme.plugin"
+
+
+class TestBareUse:
+    """``bareUse``: read WITHOUT being the base of an attribute chain."""
+
+    def test_a_bare_read_is_reported(self):
+        site = one("import yaml\nregister(yaml)\n")
+        assert site["bareUse"] == ["yaml"]
+        assert site["attributes"] == []
+
+    def test_an_attribute_access_alone_is_not_a_bare_read(self):
+        site = one("import yaml\nyaml.safe_load(x)\n")
+        assert site["referenced"] == ["yaml"]
+        assert site["attributes"] == ["safe_load"]
+        assert site["bareUse"] == []
+
+    def test_both_shapes_on_one_binding_report_both_facts(self):
+        # The case that was unrecoverable: `attributes` is non-empty, so a
+        # consumer reading it alone cannot tell the module was ALSO handed
+        # somewhere whole.
+        site = one("import yaml\nyaml.safe_load(x)\nregister(yaml)\n")
+        assert site["attributes"] == ["safe_load"]
+        assert site["bareUse"] == ["yaml"]
+
+    def test_a_dotted_chain_does_not_make_its_prefix_bare(self):
+        site = one("import google.genai\ngoogle.genai.Client()\n")
+        assert site["attributes"] == ["genai.Client"]
+        assert site["bareUse"] == []
+
+    def test_an_attribute_store_is_not_a_bare_read(self):
+        site = one("import yaml\nyaml.Loader = None\n")
+        assert site["bareUse"] == []
+
+    def test_calling_the_binding_is_a_bare_read(self):
+        # A call reads the object before calling it, and for a from-imported
+        # symbol that read IS the use.
+        site = one("from yaml import safe_load\nsafe_load(x)\n")
+        assert site["bareUse"] == ["safe_load"]
+
+    def test_an_unreferenced_import_has_no_bare_use(self):
+        site = one("import yaml\n")
+        assert site["referenced"] == []
+        assert site["bareUse"] == []
+
+    def test_bare_use_is_a_subset_of_referenced(self):
+        # A parameter shadowing the name in an unrelated function is not a
+        # reference to the import, so it is not a bare use of it either.
+        site = one("import yaml\n\n\ndef f(yaml):\n    return yaml\n")
+        assert site["referenced"] == []
+        assert site["bareUse"] == []
+
+    def test_a_string_forward_reference_is_not_a_bare_read(self):
+        # It names one symbol; it hands the module nowhere.
+        site = one('from yaml import Loader\n\n\ndef f(x: "Loader") -> None:\n    pass\n')
+        assert site["referenced"] == ["Loader"]
+        assert site["bareUse"] == []
+
+    def test_an_alias_is_reported_under_the_bound_name(self):
+        site = one("import numpy as np\nregister(np)\n")
+        assert site["bareUse"] == ["np"]
+
+    def test_a_dynamic_import_binding_can_be_bare(self):
+        found = sites('import importlib\nmod = importlib.import_module("acme")\nregister(mod)\n')
+        dynamic = [s for s in found if s["kind"] == "dynamic"][0]
+        assert dynamic["bareUse"] == ["mod"]
+
+    def test_a_star_import_has_no_bare_use(self):
+        assert one("from yaml import *\n")["bareUse"] == []
+
+
+class TestDynamicResolution:
+    """``dynamicResolution``: reaching a module's contents without naming them.
+
+    Per FILE, because a record is not an import site: it names a HANDLE (which
+    another site may have bound), and several shapes name nothing at all.
+    """
+
+    def test_getattr_on_an_imported_handle(self):
+        found = resolutions("import yaml\ngetattr(yaml, name)\n")
+        assert found == [{"kind": "getattr", "handle": "yaml", "attribute": None, "line": 2}]
+
+    def test_getattr_on_a_dotted_handle_keeps_the_chain(self):
+        found = resolutions("import yaml\ngetattr(yaml.loader, name)\n")
+        assert found == [{"kind": "getattr", "handle": "yaml", "attribute": "loader", "line": 2}]
+
+    def test_the_method_call_spelling_reads_the_handle_off_the_first_argument(self):
+        # The pytest idiom: the receiver is a fixture, not an import, and the
+        # handle being resolved is the first argument.
+        source = "import yaml\n\n\ndef test_x(monkeypatch):\n" '    monkeypatch.setattr(yaml.loader, "Loader", stub)\n'
+        assert resolutions(source) == [{"kind": "setattr", "handle": "yaml", "attribute": "loader", "line": 5}]
+
+    def test_delattr(self):
+        found = resolutions("import yaml\ndelattr(yaml, name)\n")
+        assert [r["kind"] for r in found] == ["delattr"]
+
+    def test_a_handle_bound_by_a_different_site_is_still_attributed(self):
+        # Attribution is BY NAME: the getattr is nowhere near the import that
+        # bound it, and two imports in one file must not be conflated.
+        source = "import yaml\nimport requests\n\n\ndef f(name):\n    return getattr(requests, name)\n"
+        assert resolutions(source) == [{"kind": "getattr", "handle": "requests", "attribute": None, "line": 6}]
+
+    def test_an_alias_is_reported_under_the_bound_name(self):
+        found = resolutions("import numpy as np\ngetattr(np, name)\n")
+        assert found[0]["handle"] == "np"
+
+    def test_a_from_imported_symbol_is_a_handle(self):
+        found = resolutions("from yaml import loader\ngetattr(loader, name)\n")
+        assert found[0]["handle"] == "loader"
+
+    def test_a_dynamic_import_binding_is_a_handle(self):
+        source = 'import importlib\nmod = importlib.import_module("yaml")\ngetattr(mod, name)\n'
+        assert [r["handle"] for r in resolutions(source)] == ["mod"]
+
+    def test_self_is_not_an_imported_handle(self):
+        assert resolutions("import yaml\n\n\ndef f(self, name):\n    return getattr(self, name)\n") == []
+
+    def test_a_local_receiver_is_not_an_imported_handle(self):
+        # `settings` is a parameter, not an import: reporting it would invite a
+        # consumer to implicate a distribution that has nothing to do with it.
+        assert resolutions("import yaml\n\n\ndef f(settings, name):\n    return getattr(settings, name)\n") == []
+
+    def test_a_first_argument_that_is_not_a_dotted_name_is_not_reported(self):
+        assert resolutions("import yaml\ngetattr(load(), name)\n") == []
+        assert resolutions("import yaml\ngetattr(items[0], name)\n") == []
+
+    def test_getattr_with_no_arguments_is_not_reported(self):
+        assert resolutions("import yaml\ngetattr()\n") == []
+
+    def test_a_star_import_cannot_confirm_a_handle(self):
+        # `*` binds unknowable names, so it can neither confirm nor deny that
+        # `anything` came from yaml.
+        assert resolutions("from yaml import *\ngetattr(anything, name)\n") == []
+
+    def test_globals_subscript_names_no_handle(self):
+        found = resolutions('import yaml\nglobals()["yaml"].load(x)\n')
+        assert found == [{"kind": "globals", "handle": None, "attribute": None, "line": 2}]
+
+    def test_locals_subscript_including_a_store(self):
+        assert [r["kind"] for r in resolutions('import yaml\nlocals()["x"] = yaml\n')] == ["locals"]
+
+    def test_vars_with_an_imported_argument_names_the_handle(self):
+        found = resolutions('import yaml\nvars(yaml)["safe_load"](x)\n')
+        assert found == [{"kind": "vars", "handle": "yaml", "attribute": None, "line": 2}]
+
+    def test_vars_of_a_local_is_not_reported(self):
+        assert resolutions('import yaml\n\n\ndef f(settings):\n    return vars(settings)["x"]\n') == []
+
+    def test_an_unsubscripted_namespace_call_is_not_reported(self):
+        # What a bare `globals()` is handed to is a question about a value.
+        assert resolutions("import yaml\nsend(globals())\n") == []
+
+    def test_a_method_named_vars_is_not_a_namespace_lookup(self):
+        assert resolutions('import yaml\nobj.vars()["x"]\n') == []
+
+    def test_exec_and_eval_name_nothing(self):
+        found = resolutions('import yaml\nexec("x = 1")\neval(expr)\n')
+        assert found == [
+            {"kind": "exec", "handle": None, "attribute": None, "line": 2},
+            {"kind": "eval", "handle": None, "attribute": None, "line": 3},
+        ]
+
+    def test_a_method_named_eval_is_not_reported(self):
+        # `df.eval("a + b")` is somebody else's method.
+        assert resolutions('import pandas\ndf.eval("a + b")\n') == []
+
+    def test_a_computed_import_module_is_reported_with_no_handle(self):
+        # Previously reported NOWHERE: not a site (no module name to report),
+        # and there was no other list to put it in.
+        found = resolutions("import importlib\nimportlib.import_module(name)\n")
+        assert found == [{"kind": "import_module", "handle": None, "attribute": None, "line": 2}]
+
+    def test_a_computed_dunder_import_is_reported(self):
+        assert [r["kind"] for r in resolutions("__import__(name)\n")] == ["__import__"]
+
+    def test_a_literal_import_module_stays_a_site_and_is_not_double_reported(self):
+        source = 'import importlib\nimportlib.import_module("yaml")\n'
+        assert [s["kind"] for s in sites(source)] == ["import", "dynamic"]
+        assert resolutions(source) == []
+
+    def test_import_module_with_no_arguments_is_not_reported(self):
+        assert resolutions("import importlib\nimportlib.import_module()\n") == []
+
+    def test_records_are_ordered_by_position(self):
+        source = "import yaml\nimport os\n" "exec(a)\n" "getattr(os, n), getattr(yaml, n)\n"
+        found = resolutions(source)
+        assert [(r["kind"], r["handle"], r["line"]) for r in found] == [
+            ("exec", None, 3),
+            ("getattr", "os", 4),
+            ("getattr", "yaml", 4),
+        ]
+
+    def test_two_records_on_one_line_are_ordered_by_column(self):
+        # The line alone does not order these: `ast.walk` is breadth-first, so
+        # the NESTED getattr is reached a level later than the flat one and
+        # arrives second. Sorting on the line only (a real mutation of the sort
+        # key) yields ("yaml", "os") -- AST-walk order, which the document
+        # promises never to emit.
+        found = resolutions("import yaml\nimport os\nf(getattr(os, n)), getattr(yaml, n)\n")
+        assert [(r["handle"], r["line"]) for r in found] == [("os", 3), ("yaml", 3)]
+
+    def test_a_file_with_no_dynamic_shapes_reports_an_empty_list(self, tmp_path):
+        # Present and empty, never absent: "searched and found none" is a
+        # different fact from "never looked".
+        (tmp_path / "a.py").write_text("import yaml\nyaml.safe_load(x)\n")
+        analyzed, _ = collect_imports(tmp_path)
+        assert analyzed[0]["dynamicResolution"] == []
+
+    def test_a_conditional_getattr_is_still_reported(self):
+        assert [r["kind"] for r in resolutions("import yaml\nif x:\n    getattr(yaml, n)\n")] == ["getattr"]
+
+
 class TestUnanalyzableFiles:
     """A file nobody could read must never look like a file with no imports."""
 
@@ -388,7 +678,8 @@ class TestUnanalyzableFiles:
         latin1.write_bytes("import yaml  # caf\xe9\n".encode("latin-1"))
         found, reason = analyze_file(latin1)
         assert reason is None
-        assert [s["module"] for s in found] == ["yaml"]
+        assert [s["module"] for s in found["sites"]] == ["yaml"]
+        assert found["dynamicResolution"] == []
 
     def test_a_parseable_but_too_deep_file_lands_in_unanalyzable(self, tmp_path):
         # A 1200-branch elif chain parses fine but nests 1200 AST levels, so the
@@ -608,6 +899,24 @@ class TestModuleFilter:
         analyzed, _ = collect_imports(tmp_path)
         assert filter_modules(analyzed, {"yaml"})[0]["sites"] == analyzed[0]["sites"]
 
+    def test_dynamic_resolution_survives_a_filter_that_removed_its_handle(self, tmp_path):
+        # The filter drops the `os` SITE, and with it the only binding the
+        # `getattr` record joins to -- yet the record stays, because it names a
+        # binding rather than a module, and a filtered view that hid it would
+        # under-report dynamic reach. The handle-less `exec` has no module a
+        # filter could ever match, so it must survive every filter.
+        (tmp_path / "a.py").write_text("import yaml\nimport os\ngetattr(os, n)\nexec(src)\n")
+        analyzed, _ = collect_imports(tmp_path)
+
+        filtered = filter_modules(analyzed, {"yaml"})
+
+        assert [s["module"] for s in filtered[0]["sites"]] == ["yaml"]
+        assert filtered[0]["dynamicResolution"] == analyzed[0]["dynamicResolution"]
+        assert [(r["kind"], r["handle"]) for r in filtered[0]["dynamicResolution"]] == [
+            ("getattr", "os"),
+            ("exec", None),
+        ]
+
     def test_parse_modules(self):
         assert parse_modules("yaml, click ,yaml") == {"yaml", "click"}
         assert parse_modules(None) is None
@@ -692,6 +1001,75 @@ class TestDeterminism:
         assert analyzed[0]["sites"][0]["module"] == "yaml"
 
 
+class TestNewFieldDeterminism:
+    """``imported`` / ``bareUse`` / ``dynamicResolution`` must not wobble."""
+
+    SOURCE = (
+        "import yaml\n"
+        "import google.genai\n"
+        "from a.b import c as d\n"
+        "import importlib\n"
+        "\n\n"
+        "def go(name, monkeypatch):\n"
+        '    monkeypatch.setattr(yaml.loader, "Loader", stub)\n'
+        "    getattr(google.genai, name)\n"
+        "    exec(name)\n"
+        "    importlib.import_module(name)\n"
+        '    return globals()["d"], d, register(yaml)\n'
+    )
+
+    def _document(self, interpreter, root):
+        env = dict(os.environ)
+        env["PYTHONHASHSEED"] = "0" if interpreter is None else env.get("PYTHONHASHSEED", "0")
+        return subprocess.run(
+            [interpreter or sys.executable, CHECKER, "--imports", str(root)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def _write(self, root):
+        (root / "app.py").write_text(self.SOURCE)
+
+    def test_new_fields_do_not_depend_on_the_hash_seed(self, tmp_path):
+        # Every new field is built from sets (bare reads, handles), so an
+        # unsorted emission would ride PYTHONHASHSEED straight into the bytes.
+        self._write(tmp_path)
+        env = dict(os.environ)
+        documents = []
+        for seed in ("0", "1", "12345"):
+            env["PYTHONHASHSEED"] = seed
+            run = subprocess.run(
+                [sys.executable, CHECKER, "--imports", str(tmp_path)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            assert run.returncode == 0, run.stderr
+            documents.append(run.stdout)
+        assert len(set(documents)) == 1
+
+    def test_new_fields_do_not_depend_on_the_interpreter_version(self, tmp_path):
+        # `line` is the one field allowed to differ across versions (3.9 has no
+        # per-alias position info), so compare the rest.
+        interpreters = other_interpreters()
+        if not interpreters:
+            pytest.skip("no second interpreter version available on this machine")
+        self._write(tmp_path)
+        mine = self._document(None, tmp_path)
+        assert mine.returncode == 0, mine.stderr
+        expected = json.loads(mine.stdout)["imports"]
+        for interpreter in interpreters:
+            run = self._document(interpreter, tmp_path)
+            assert run.returncode == 0, run.stderr
+            theirs = json.loads(run.stdout)["imports"]
+            assert [f["dynamicResolution"] for f in theirs] == [f["dynamicResolution"] for f in expected]
+            for file_theirs, file_mine in zip(theirs, expected):
+                for site_theirs, site_mine in zip(file_theirs["sites"], file_mine["sites"]):
+                    assert site_theirs["imported"] == site_mine["imported"]
+                    assert site_theirs["bareUse"] == site_mine["bareUse"]
+
+
 class TestImportsCli:
     """The CLI mode: one JSON document on stdout, exit 0, no gate."""
 
@@ -739,6 +1117,21 @@ class TestImportsCli:
 
         doc = json.loads(out)
         assert [s["module"] for s in doc["imports"][0]["sites"]] == ["yaml"]
+
+    def test_modules_flag_leaves_dynamic_resolution_whole(self, tmp_path, capsys):
+        # End to end: the emitted document still carries every record, key
+        # present and populated, even though the filter removed the site that
+        # bound the handle one of them names.
+        (tmp_path / "a.py").write_text("import yaml\nimport os\ngetattr(os, n)\nexec(src)\n")
+
+        _, out, _ = self._run(["checker.py", "--imports", "--modules", "yaml", str(tmp_path)], capsys)
+
+        entry = json.loads(out)["imports"][0]
+        assert [s["module"] for s in entry["sites"]] == ["yaml"]
+        assert entry["dynamicResolution"] == [
+            {"kind": "getattr", "handle": "os", "attribute": None, "line": 3},
+            {"kind": "exec", "handle": None, "attribute": None, "line": 4},
+        ]
 
     def test_empty_modules_filter_is_a_usage_error(self, tmp_path, capsys):
         (tmp_path / "a.py").write_text("import yaml\n")

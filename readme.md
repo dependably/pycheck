@@ -126,7 +126,7 @@ schema, so every tool in the suite parses the same way:
 ```json
 {
   "tool": "Dependably.pycheck",
-  "toolVersion": "1.4.0",
+  "toolVersion": "1.5.0",
   "schemaVersion": "1.0",
   "target": "src",
   "summary": {
@@ -192,7 +192,7 @@ def load(path: "safe_load") -> None:
 ```json
 {
   "tool": "Dependably.pycheck",
-  "toolVersion": "1.4.0",
+  "toolVersion": "1.5.0",
   "schemaVersion": "1.0",
   "documentType": "imports",
   "target": ".",
@@ -217,7 +217,9 @@ def load(path: "safe_load") -> None:
           "bindings": ["google"],
           "referenced": ["google"],
           "reexported": [],
-          "attributes": ["genai.Client"]
+          "attributes": ["genai.Client"],
+          "imported": "google.genai",
+          "bareUse": []
         },
         {
           "module": "yaml",
@@ -229,9 +231,12 @@ def load(path: "safe_load") -> None:
           "bindings": ["safe_load"],
           "referenced": ["safe_load"],
           "reexported": [],
-          "attributes": []
+          "attributes": [],
+          "imported": "safe_load",
+          "bareUse": ["safe_load"]
         }
-      ]
+      ],
+      "dynamicResolution": []
     }
   ],
   "unanalyzable": [
@@ -248,7 +253,14 @@ interpreter in the supported range, and nothing in it depends on filesystem iter
 order. (The one value that does vary by interpreter is `line`, below.)
 
 One site per imported name (`from a import b, c` is two sites, `import a, b` is two):
-that is what makes `qualified` well defined when the source module is bare.
+that is what makes `qualified` well defined when the source module is bare. Each file
+entry also carries `dynamicResolution` — the ways that file reaches a module's contents
+without naming them in an import statement — described [below](#dynamic-resolution).
+
+The document only ever grows. Every field released in 1.4.0 keeps its name, its meaning
+and its position; `imported`, `bareUse` and `dynamicResolution` (1.5.0) were appended
+after them, so a consumer written against the earlier shape reads the same values from
+the same keys.
 
 `summary` counts what the document contains:
 
@@ -274,6 +286,8 @@ Each import site:
 | `referenced` | Which bindings are read in code — including from string forward-reference annotations (`def f(x: "Loader")`) and `typing.cast("Loader", x)`, which a scanner that masks string literals cannot see. Scope-aware: a parameter shadowing the name in an unrelated function is not a reference to the import. |
 | `reexported` | Which bindings are declared public API, via `__all__` or a PEP 484 redundant alias (`from m import X as X`). **Separate from `referenced` on purpose** — they are different facts. A consumer that wants "used at all" takes the union. |
 | `attributes` | The dotted attribute chains accessed on a binding, sorted: `yaml.safe_load(...)` → `["safe_load"]`, `google.genai.Client()` → `["genai.Client"]`, `a.b.c.run()` → `["b.c.run"]`. The **whole** chain, because for a dotted or namespace module the first segment is module path, not symbol — a consumer that matched a distribution to `qualified` (`google.genai`) strips that prefix and is left with `Client`. Only the maximal chain is recorded, never its prefixes. This is the symbol-level fact `--check` has no reason to keep. See the limits below before reading an empty list as a negative. |
+| `imported` | The name the SOURCE module gives what this site binds, exactly as the statement spells it: the symbol for a from-import (`from a.b import c as d` → `c`), the whole dotted path for a plain one (`import a.b.c` → `a.b.c`, where `qualified` stops at `a.b`), the literal for a dynamic one. `bindings` is what THIS file calls it; the pair is the alias relation. Without it `from a.b import c as d` and `from a import c as d` have identical facts, and the module's own name for the binding is in no field. |
+| `bareUse` | Which bindings are read WITHOUT being the base of an attribute chain — `register(yaml)` or `getattr(yaml, name)`, not `yaml.load(...)`. Always a subset of `referenced`. It is the "handed to something that can reach anything in the module" signal, and `attributes` cannot carry it: that list records the accesses, not the read. Calling the binding counts (a call reads the object first), which for a from-imported symbol is the use itself. A string forward reference does not: it names one symbol and passes the module nowhere. |
 
 `from __future__ import ...` is reported here (the facts export reports every import and
 lets the consumer filter), unlike in `--check`, where it is skipped because it can never
@@ -303,6 +317,85 @@ import.
 access on the binding was observed", never "that symbol is unused". A consumer that reads
 absence here as evidence of non-use will produce wrong "not reachable" claims; the import
 site itself, and its `referenced` flag, are the facts to rely on.
+
+### Dynamic resolution
+
+A module's contents can be reached without naming them in an import statement. The AST
+sees these trivially and nothing else in the document can show them, so each file entry
+carries a `dynamicResolution` list — present and empty when a file does none, because
+"searched and found none" is a different fact from "never looked".
+
+```python
+import importlib
+import yaml
+from google import genai
+
+
+def configure(monkeypatch, settings, name):
+    monkeypatch.setattr(yaml.loader, "Loader", yaml.SafeLoader)
+    getattr(genai, name)
+    getattr(settings, name)
+    importlib.import_module(name)
+    exec(source)
+```
+
+```json
+"dynamicResolution": [
+  { "kind": "setattr",       "handle": "yaml",  "attribute": "loader", "line": 7 },
+  { "kind": "getattr",       "handle": "genai", "attribute": null,     "line": 8 },
+  { "kind": "import_module", "handle": null,    "attribute": null,     "line": 10 },
+  { "kind": "exec",          "handle": null,    "attribute": null,     "line": 11 }
+]
+```
+
+Line 9 produces nothing: `settings` is a parameter, not an import. Line 8 also makes
+`genai` a `bareUse` of its site — handing a module to `getattr` is handing it somewhere
+whole — while line 7 does not, because `yaml.loader` is an attribute chain and lands in
+that site's `attributes` instead.
+
+| Field | Meaning |
+| ----- | ------- |
+| `kind` | The callable as the source spells it, from a closed set: `getattr`, `setattr`, `delattr`, `globals`, `locals`, `vars`, `exec`, `eval`, `import_module`, `__import__`. A spelling, not a category invented here. |
+| `handle` | The bound name whose contents are being reached (`yaml`), or `null` when the shape names none. `null` is a fact — "this file evaluates source it never names" — not a missing value. |
+| `attribute` | The dotted remainder when the handle was reached through one (`getattr(yaml.loader, ...)` → `"loader"`), else `null`. Spelled exactly like an `attributes` entry, so the two join without a second grammar. |
+| `line` | 1-based line of the call. |
+
+**Records are per FILE, and `handle` is joined by NAME.** A record is not an import site:
+it has no module, and three of the shapes name no handle at all. The handle it does name
+may have been bound by a different site in the same file — or by more than one — so the
+consumer joins `handle` against each site's `bindings`, rather than the document
+asserting a containment it cannot know. The file is the smallest scope in which the name
+means anything, so it is the scope the list hangs off.
+
+What is reported, and what deliberately is not:
+
+- **`getattr` / `setattr` / `delattr`** are reported when the FIRST ARGUMENT is a name (or
+  dotted name) this file imported. The receiver is ignored, so the method spelling
+  `monkeypatch.setattr(yaml.loader, "Loader", stub)` — the common pytest idiom — is caught.
+  `getattr(self, name)` and `getattr(settings, name)` are not reported at all: a handle the
+  file never imported implicates no import, and naming it would invite a consumer to match
+  it against an unrelated distribution. Neither is a first argument that is not a plain
+  dotted name (`getattr(load(), name)`) — what it resolves on is a question about a value.
+- **`globals()[...]` / `locals()[...]` / `vars()[...]`** are reported in their subscripted
+  form, with no handle; `vars(yaml)[...]` names one. An unsubscripted `globals()` handed
+  somewhere else is a question about a value, and `obj.vars()[...]` is somebody else's
+  method.
+- **`exec(...)` / `eval(...)`** are reported with no handle: the names they resolve are
+  inside a string this analysis never parses. Only the bare-name call, so a `df.eval(...)`
+  is not reported.
+- **A computed `importlib.import_module(x)` / `__import__(x)`** is reported with no handle.
+  A literal argument is already a `dynamic` import SITE with a module name; a computed one
+  has no module name to report, and used to be reported nowhere at all.
+- **The symbol a `getattr` resolves is not reported, even when it is a literal.**
+  `getattr(yaml, "load")` records the handle, not `"load"`. The handle is the fact: a
+  literal name in one call says nothing about the computed call next to it, and a consumer
+  narrowing to it would under-report exactly where this document must not.
+- A record carries no `conditional` flag. Whether the call sits under `try:`/`if` is a fact
+  about the statement, not about what it resolves.
+
+`--modules` does not filter `dynamicResolution`: its records name a binding rather than a
+module, and the handle-less ones name nothing a module filter could match, so filtering
+would make a narrowed view look quieter than the facts warrant.
 
 ### `unanalyzable`
 
