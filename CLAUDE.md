@@ -27,9 +27,10 @@ Pure standard library at runtime — no external dependencies. Requires Python 3
   `ImportChecker` methods delegate) so every mode prints paths and picks files
   the same way.
 - `src/import_facts.py` - The `--imports` export: `collect_file_facts` (per-file
-  sites), `collect_imports` (scan + `unanalyzable`), `build_imports_report` (the
-  document), `run_imports` (the mode). Reuses `checker`'s forward-reference and
-  scope analysis rather than re-deriving it.
+  sites), `collect_dynamic_resolution` (per-file `getattr`/`exec`/computed-import
+  records), `collect_imports` (scan + `unanalyzable`), `build_imports_report`
+  (the document), `run_imports` (the mode). Reuses `checker`'s forward-reference
+  and scope analysis rather than re-deriving it.
 - `src/validators/` - The `--validate` package:
   - `runner.py` - discovers config artifacts under the target and runs the
     matching validator; prints a per-file report and returns the exit code.
@@ -164,6 +165,45 @@ python src/checker.py --validate .
   module docstring and the readme instead — **an empty `attributes` is opaque,
   never a negative.** If that ever changes, it must cover both forms or name the
   one it does not.
+- **`bareUse` is the read `attributes` cannot show.** A binding read without
+  being the base of an attribute chain (`register(yaml)`, `getattr(yaml, n)`,
+  or a call of a from-imported symbol) is handed somewhere whole, so it reaches
+  anything in the module. `_ReferenceCollector` marks the base Name of every
+  recorded chain (`_chain_bases`, filled by `_record_chain`, which always runs
+  on the outermost `Attribute` BEFORE the walk descends to the base — parent
+  before child); a load that is not one of those is bare. Always a subset of
+  `referenced`, so the same scope resolution decides whether the read belongs to
+  the import at all. String forward references are NOT bare: an annotation names
+  one symbol and passes the module nowhere.
+- **`imported` is the source module's own name for the binding.** `alias.name`
+  as written: the symbol for a from-import, the whole dotted path for a plain
+  one (`import a.b.c` → `a.b.c`, where `qualified` stops at `a.b`), the literal
+  for a dynamic one. Without it `from a.b import c as d` and `from a import c as
+  d` have identical facts and the consumer re-reads raw source to recover `c`.
+- **`dynamicResolution` is PER FILE and joined by NAME.** `getattr`/`setattr`/
+  `delattr` on an imported handle, a `globals()`/`locals()`/`vars()` subscript,
+  `exec`/`eval`, and a COMPUTED `import_module`/`__import__` (the literal form
+  is a `dynamic` site already). A record is not an import site — it has no
+  module, and several shapes name no handle at all, which is reported as
+  `handle: null` rather than omitted ("names nothing" ≠ "not present"). The
+  handle it does name may have been bound by a different site of the same file,
+  so attribution is by NAME against `bindings`, never by containment. The
+  handle comes from the FIRST ARGUMENT, so the pytest method spelling
+  (`monkeypatch.setattr(yaml.loader, ...)`) is caught and the receiver is
+  irrelevant; a handle the file never imported (`getattr(self, n)`,
+  `getattr(settings, n)`) is not reported at all, or a consumer matching per
+  handle would implicate an unrelated distribution. `exec`/`eval`/`globals` and
+  friends match only the bare-name call (`df.eval(...)` is somebody else's
+  method), and records sort by (line, column) so the list never rides AST-walk
+  order. The literal symbol of `getattr(yaml, "load")` is deliberately NOT
+  reported: the handle is the fact, and narrowing to a literal under-reports
+  wherever a computed call sits beside it.
+- **Additive only.** Consumers are written against this document, so 1.5.0's
+  three fields were APPENDED (`imported`, `bareUse` on a site;
+  `dynamicResolution` on a file entry) with every 1.4.0 field keeping its name,
+  value and position. `filter_modules` carries `dynamicResolution` through
+  unfiltered — its records name a binding, not a module, and dropping the
+  handle-less ones would make a narrowed view look cleaner than the facts.
 - The mode reports; it never gates. Exit 0 whenever the scan ran, unanalyzable
   files included; `--fail-on` is inert. `--modules A,B,C` filters what is
   emitted, never the facts — every scanned file stays listed.

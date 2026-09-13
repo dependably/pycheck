@@ -6,6 +6,49 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-09-12
+
+### Added
+
+Three additions to the `--imports` facts document, each closing a gap that forced its
+first consumer (the sbom-reach reachability tool) to re-scan the raw source with regexes
+on top of the facts pycheck had just handed it — which is the thing publishing facts was
+meant to eliminate. All three are **additive**: every field released in 1.4.0 keeps its
+name, its value and its position, the findings envelope is untouched, and no other mode
+changes.
+
+- **`dynamicResolution` per file: reaching a module's contents without naming them.**
+  `getattr` / `setattr` / `delattr` on a handle the file imported, a `globals()` /
+  `locals()` / `vars()` subscript, `exec` / `eval`, and a **computed**
+  `importlib.import_module(x)` / `__import__(x)` — the last of which was previously
+  reported nowhere at all, since there is no module name to report. Each record carries
+  the **handle** it names (`{"kind": "setattr", "handle": "yaml", "attribute": "loader",
+  "line": 7}`), because a consumer attributes these per handle: a `getattr(settings, …)`
+  must not implicate an unrelated distribution imported by the same file. The handle is
+  read off the FIRST ARGUMENT, never the receiver, so the common pytest idiom
+  `monkeypatch.setattr(yaml.loader, "Loader", stub)` is caught while `getattr(self, name)`
+  and `getattr(settings, name)` are not reported at all. Shapes that name no handle say so
+  explicitly with `"handle": null` — "names nothing" is a different fact from "not
+  present". The list is per FILE and joined by NAME: a record is not an import site, and
+  the handle may well have been bound by a different site of the same file.
+- **`bareUse` per site: was the binding ever read WITHOUT being the base of an attribute
+  chain** — `register(yaml)` rather than `yaml.load(...)`. That is the "handed to something
+  that can reach anything in the module" signal, and it was unrecoverable whenever
+  `attributes` was non-empty, because the document recorded the accesses and not the read.
+  Always a subset of `referenced`; a call of the binding counts, a string forward reference
+  does not.
+- **`imported` per site: the source module's own name for what the site binds.**
+  `from a.b import c as d` reported `qualified: "a.b"` and `bindings: ["d"]` — the same
+  shape as `from a import c as d` — so `c` appeared in no field and the consumer read raw
+  source to recover it. `imported` is the name as the statement spells it: the symbol for a
+  from-import, the whole dotted path for a plain one (`import a.b.c` → `a.b.c`, where
+  `qualified` stops at `a.b`), the literal for a dynamic one.
+
+pycheck still learns nothing about distributions, purls, SBOMs or vulnerabilities: these
+are language facts about what the code does. The symbol a `getattr` resolves is
+deliberately not reported even when it is a literal — the handle is the fact, and a
+consumer narrowing to `"load"` would under-report wherever a computed call sits beside it.
+
 ## [1.4.0] - 2026-09-12
 
 ### Added
