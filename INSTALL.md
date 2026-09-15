@@ -16,13 +16,15 @@ source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 # Install in development mode
 pip install -e .
 
-# Or install development dependencies
-pip install -r requirements-dev.txt
+# Or install with the dev extras, from the private Dependably registry
+# (this is exactly what `make install` runs; see method 3 for credentials)
+PIP_CONFIG_FILE=./pip.conf pip install -e ".[dev]"
 ```
 
 ### 2. Build and Install a Distribution Package
 
-The distribution is `Dependably.pycheck` (current version `1.2.1`). Build the
+The distribution is `Dependably.pycheck` (this checkout is version `1.5.0`, from
+`pyproject.toml` — that file is the authority if this line ever drifts). Build the
 wheel and source distribution locally, then install the built artifact:
 
 ```bash
@@ -33,43 +35,63 @@ pip install build
 python -m build
 
 # Install the freshly built wheel
-pip install dist/dependably_pycheck-1.2.1-py3-none-any.whl
+pip install dist/dependably_pycheck-1.5.0-py3-none-any.whl
 
 # Or install the source distribution
-pip install dist/dependably_pycheck-1.2.1.tar.gz
+pip install dist/dependably_pycheck-1.5.0.tar.gz
 ```
 
 `python -m build` normalizes the project name (`Dependably.pycheck`) to
 `dependably_pycheck` in the artifact filenames, so the produced files are
-`dependably_pycheck-1.2.1-py3-none-any.whl` and `dependably_pycheck-1.2.1.tar.gz`.
-The editable install in method 1 (`pip install -e .`) avoids the filename
-entirely and is the simplest path for development.
+`dependably_pycheck-<version>-py3-none-any.whl` and
+`dependably_pycheck-<version>.tar.gz`. The editable install in method 1
+(`pip install -e .`) avoids the filename entirely and is the simplest path for
+development.
 
-### 3. Install from PyPI (once published)
+### 3. Install from the private Dependably registry
 
-`Dependably.pycheck` is **not yet published to PyPI**. Once it is released, it
-will install with:
+`Dependably.pycheck` is published to the **private Dependably registry only**. It is
+**not on public PyPI** and will not be — an install must therefore name the private
+index:
 
 ```bash
-pip install Dependably.pycheck
+pip install --index-url https://dependably.northwardlabs.ca/simple/ Dependably.pycheck
 ```
 
-Until then, use the from-source (method 1) or build-and-install (method 2)
-instructions above.
+Credentials do not belong in the URL. Put them in `~/.netrc` (`chmod 600`):
+
+```
+machine dependably.northwardlabs.ca
+  login ci
+  password <your REGISTRY_KEY token>
+```
+
+Or point pip at the `pip.conf` committed in this repo, which sets the same index (that
+is what `make install` does):
+
+```bash
+PIP_CONFIG_FILE=./pip.conf pip install "Dependably.pycheck"
+```
+
+The registry serves the versions that have actually been released, which can lag this
+checkout — `git tag` and `CHANGELOG.md` are what say which. `--imports` needs 1.4.0 or
+later, and its full facts document (`imported`, `bareUse`, `dynamicResolution`) needs
+1.5.0.
 
 ## Usage
 
-After installation, the tool provides two command-line entry points:
+After installation, the tool provides three command-line entry points, all of them
+the same program (`pyproject.toml`'s `[project.scripts]`):
 
 ### Command Line Usage
 
 ```bash
-# Primary command
-python-import-checker --check src/
-python-import-checker --cleanup myfile.py
+# Canonical command (matches the package and repo name)
+pycheck --check src/
+pycheck --cleanup myfile.py
 
-# Alternative command
-import-checker --check src/
+# Backward-compatible aliases
+python-import-checker --check src/
 import-checker --cleanup myfile.py --verbose
 ```
 

@@ -12,11 +12,19 @@ for CI.
 
 Requires Python 3.9 or later.
 
+`Dependably.pycheck` is published to the **private Dependably registry**, never to public
+PyPI, so an install has to name that index:
+
 ```bash
-pip install Dependably.pycheck
+pip install --index-url https://dependably.northwardlabs.ca/simple/ Dependably.pycheck
 ```
 
-This installs the `import-checker` command (also available as `python-import-checker`).
+Put the credentials in `~/.netrc` (`chmod 600`) rather than in the URL, or point
+`PIP_CONFIG_FILE` at a `pip.conf` that sets the index once — see
+[INSTALL.md](INSTALL.md) for both, and for installing from source.
+
+This installs the `pycheck` command, with `import-checker` and
+`python-import-checker` as backward-compatible aliases for the same entry point.
 
 ## Usage
 

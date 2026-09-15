@@ -27,6 +27,17 @@ All notable changes to `pycheck` are documented here. The format is based on
   a `str`), the string's tail is not split into `attribute`, and a string whose head no
   import bound is still nothing. No new field: this is coverage, so the tool's version
   moves and `schemaVersion` does not.
+
+### Documentation
+
+- **`INSTALL.md` and `readme.md` now agree with each other and with `pyproject.toml`.**
+  `INSTALL.md` quoted version `1.2.1` throughout, listed two console scripts where
+  `[project.scripts]` defines three (`pycheck`, plus the `import-checker` /
+  `python-import-checker` aliases), and offered "install from PyPI once published" —
+  while `readme.md` told users to `pip install Dependably.pycheck` with no index at all.
+  This package is published to the private Dependably registry ONLY, so the unqualified
+  line was the wrong one: both now name the private index, and point at `~/.netrc` or
+  `pip.conf` for credentials rather than embedding them in a URL.
 - **A stable `code` on every `unanalyzable` entry**, beside the existing human `reason`:
   `unreadable`, `syntax-error`, `parse-error`, `analysis-error`, `internal-error`,
   `symlinked-directory`, `unlistable-directory` (`import_facts.UNANALYZABLE_CODES`, and a
