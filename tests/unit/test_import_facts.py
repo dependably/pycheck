@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 from checker import (  # noqa: E402
     FACTS_SUFFIXES,
+    SCHEMA_VERSION,
     SKIP_SYMLINKED_DIR,
     SKIP_UNLISTABLE_DIR,
     _skip_walk_error,
@@ -40,6 +41,7 @@ from import_facts import (  # noqa: E402
     CODE_UNLISTABLE_DIRECTORY,
     CODE_UNREADABLE,
     DOCUMENT_TYPE,
+    FACTS_SCHEMA_VERSION,
     UNANALYZABLE_CODES,
     analyze_file,
     build_imports_report,
@@ -1022,7 +1024,7 @@ class TestDocument:
         doc = build_imports_report(tmp_path, analyzed, unanalyzable, 0)
 
         assert doc["tool"] == "Dependably.pycheck"
-        assert doc["schemaVersion"] == "1.0"
+        assert doc["schemaVersion"] == FACTS_SCHEMA_VERSION == "1.1"
         assert doc["documentType"] == DOCUMENT_TYPE == "imports"
         assert isinstance(doc["toolVersion"], str) and doc["toolVersion"]
         assert doc["target"] == str(tmp_path)
@@ -1034,6 +1036,27 @@ class TestDocument:
             "imports": 1,
             "exitCode": 0,
         }
+
+    def test_the_facts_document_versions_independently_of_the_findings_one(self, tmp_path):
+        # Two payloads behind one envelope identity: a shared number would have
+        # to move whenever either grew, which tells a findings consumer that
+        # something changed when nothing did.
+        (tmp_path / "a.py").write_text("import yaml\n")
+        analyzed, unanalyzable = collect_imports(tmp_path)
+
+        doc = build_imports_report(tmp_path, analyzed, unanalyzable, 0)
+
+        assert FACTS_SCHEMA_VERSION != SCHEMA_VERSION
+        assert doc["schemaVersion"] == FACTS_SCHEMA_VERSION
+        # ...and the findings document is untouched by this change.
+        assert SCHEMA_VERSION == "1.0"
+
+    def test_the_facts_schema_version_is_a_major_minor_pair(self, tmp_path):
+        major, dot, minor = FACTS_SCHEMA_VERSION.partition(".")
+        assert dot == "." and major.isdigit() and minor.isdigit()
+        # A consumer gates on the major and proceeds on a newer minor; this
+        # build is major 1, so that arm stays reachable rather than theoretical.
+        assert major == "1" and int(minor) >= 1
 
     def test_summary_counts_the_sites_actually_emitted(self, tmp_path):
         (tmp_path / "a.py").write_text("import yaml\nimport os\n")

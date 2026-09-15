@@ -106,6 +106,21 @@ python src/checker.py --validate .
   no `documentType` means "findings document" (schema `1.0` predates the split).
   Sibling tools growing their own facts documents should follow this shape
   rather than inventing a second envelope.
+- **The two documents version INDEPENDENTLY, and `schemaVersion` describes the
+  DOCUMENT, not the tool.** `checker.SCHEMA_VERSION` is the findings document's
+  (still `1.0`, because that payload has not changed);
+  `import_facts.FACTS_SCHEMA_VERSION` is the facts document's (`1.1`, for the
+  `unanalyzable` `code` field). They share an envelope identity, not a payload,
+  so one number would have to move whenever either payload grew — telling every
+  findings consumer something changed when nothing did, and still unreadable
+  without `documentType`. MINOR = purely additive (read it, note it, proceed);
+  MAJOR = something released was removed, renamed, moved or changed meaning
+  (refuse rather than guess); NEITHER moves for coverage or accuracy alone —
+  that is the tool's own semver. 1.4.0 and 1.5.0 both grew this document while
+  the number stayed at `1.0`, which is exactly why sbom-reach's
+  "newer minor ⇒ note and proceed" arm was structurally unreachable and it had
+  to probe for key presence instead. The rule is stated in `readme.md` beside
+  the document spec; bump the minor in the same commit as the field.
 - **`--imports` reads `.pyi` stubs; the rewriting modes do not.** `FACTS_SUFFIXES`
   (`checker.py`) is `PYTHON_SUFFIXES` plus `.pyi`, passed to
   `discover_python_files` only from `import_facts._discover`. A stub's imports are

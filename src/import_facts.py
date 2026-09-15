@@ -62,7 +62,6 @@ try:  # flat layout (src/ on sys.path)
         CODE_UNLISTABLE_DIRECTORY,
         EXIT_OK,
         FACTS_SUFFIXES,
-        SCHEMA_VERSION,
         TOOL_NAME,
         UnanalyzablePath,
         __version__,
@@ -80,7 +79,6 @@ except ImportError:  # pragma: no cover - installed wheel layout (src.checker)
         CODE_UNLISTABLE_DIRECTORY,
         EXIT_OK,
         FACTS_SUFFIXES,
-        SCHEMA_VERSION,
         TOOL_NAME,
         UnanalyzablePath,
         __version__,
@@ -96,6 +94,28 @@ except ImportError:  # pragma: no cover - installed wheel layout (src.checker)
 # Discriminates this document from the shared ``findings`` envelope. A document
 # without the key is the findings document (schema 1.0 predates the split).
 DOCUMENT_TYPE = "imports"
+
+# ``schemaVersion`` of THIS document, versioned independently of the findings
+# document's ``checker.SCHEMA_VERSION`` and read together with ``documentType``.
+#
+# MAJOR.MINOR (readme.md states the rule beside the document spec):
+#   MINOR -- the document only grew. Every key released earlier keeps its name,
+#            its value and its position, so a consumer written against a lower
+#            minor of the same major reads the same facts: note the difference
+#            and proceed.
+#   MAJOR -- something released was removed, renamed, moved or changed meaning.
+#            A consumer written against an older major must refuse the document
+#            rather than guess.
+#
+# 1.1 adds ``code`` to every ``unanalyzable`` entry. It is 1.1 and not 1.0
+# because 1.4.0 and 1.5.0 both grew this document while the number stayed put,
+# which left the only consumer probing for key presence to tell releases apart
+# -- and made the "newer minor, proceed with a note" arm of its own gate
+# structurally unreachable. The tool's semver answers a different question:
+# ``pycheck`` 1.5.0 says what the TOOL is, ``schemaVersion`` says what the
+# DOCUMENT is, and a change to coverage alone (which files are scanned, which
+# shapes are recognised) moves the first and not the second.
+FACTS_SCHEMA_VERSION = "1.1"
 
 # ``kind`` values: the statement shape an import site came from.
 KIND_IMPORT = "import"  # import a.b.c [as x]
@@ -882,7 +902,9 @@ def build_imports_report(
 
     The identity fields match the findings envelope exactly (``tool`` /
     ``toolVersion`` / ``schemaVersion`` / ``target`` / ``summary``) so one
-    consumer parses both; ``documentType`` says which payload follows.
+    consumer parses both; ``documentType`` says which payload follows, and
+    ``schemaVersion`` is THIS document's (``FACTS_SCHEMA_VERSION``) -- the two
+    document types version independently, so the pair is read together.
     ``summary.imports`` counts the sites actually emitted (so it always matches
     the document, filtered or not -- ``--modules`` lowers it while leaving
     ``scanned``/``analyzed`` alone) and ``summary.unanalyzable`` counts the
@@ -895,7 +917,7 @@ def build_imports_report(
     return {
         "tool": TOOL_NAME,
         "toolVersion": __version__,
-        "schemaVersion": SCHEMA_VERSION,
+        "schemaVersion": FACTS_SCHEMA_VERSION,
         "documentType": DOCUMENT_TYPE,
         "target": str(target),
         "summary": {

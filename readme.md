@@ -195,7 +195,7 @@ def load(path: "safe_load") -> None:
 {
   "tool": "Dependably.pycheck",
   "toolVersion": "1.5.0",
-  "schemaVersion": "1.0",
+  "schemaVersion": "1.1",
   "documentType": "imports",
   "target": ".",
   "summary": {
@@ -268,6 +268,45 @@ The document only ever grows. Every field released in 1.4.0 keeps its name, its 
 and its position; `imported`, `bareUse` and `dynamicResolution` (1.5.0) were appended
 after them, so a consumer written against the earlier shape reads the same values from
 the same keys.
+
+#### `schemaVersion`: what moves it, and when
+
+`schemaVersion` describes the **document**, not the tool, and it is `MAJOR.MINOR`:
+
+- **MINOR** — the document only grew. A new key, a new member of an open set (another
+  `unanalyzable` `code`), a new optional payload: everything released earlier keeps its
+  name, its value and its position. A consumer written against a lower minor of the same
+  major reads exactly the facts it always did, so the right response to a higher minor is
+  to note it and carry on.
+- **MAJOR** — something released was removed, renamed, moved or changed meaning. A
+  consumer written against an older major cannot read this document correctly and should
+  refuse it rather than guess.
+- Neither moves for a change in **coverage or accuracy** — which files are scanned, which
+  shapes are recognised. That is what the tool's own version is for. `pycheck 1.5.0` says
+  what the tool is; `schemaVersion` says what the document is.
+
+**The two document types version independently**, and `documentType` says which one you
+are holding. The findings document is at `1.0` and has not moved, because its payload has
+not changed; the imports document is at `1.1` (the `unanalyzable` `code` field). They
+share an envelope *identity*, not a payload — one number covering both would have to move
+whenever either payload grew, which would tell every findings consumer that something had
+changed when nothing had, and a reader still could not say what the new number meant
+without checking `documentType` first. A document with no `documentType` is a findings
+document at schema `1.0`.
+
+Read the pair, gate on the major:
+
+```python
+major, _, minor = doc["schemaVersion"].partition(".")
+if doc.get("documentType") != "imports" or major != "1":
+    raise SomeError("not an imports document this build understands")
+if int(minor) > 1:
+    note("newer pycheck facts schema; reading the fields this build knows")
+```
+
+`--imports` shipped in 1.4.0 at schema `1.0` and grew in 1.5.0 without the number moving;
+that is the gap this rule closes, and it is why a consumer of a 1.4.0/1.5.0 document has
+to probe for key presence rather than compare versions.
 
 `summary` counts what the document contains:
 

@@ -25,6 +25,21 @@ All notable changes to `pycheck` are documented here. The format is based on
   an interpreter message. `code` is appended after `reason`, and both halves are chosen
   where the failure happens rather than recovered from the text downstream.
 
+### Changed
+
+- **The `--imports` document's `schemaVersion` is now `1.1`, and the two document types
+  version independently.** `schemaVersion` describes the DOCUMENT, not the tool: MINOR
+  for a purely additive change (read it, note it, proceed), MAJOR when something released
+  is removed, renamed, moved or changes meaning (refuse rather than guess), and neither
+  for a change in coverage or accuracy — that is what the tool's own semver is for. The
+  rule is stated in `readme.md` beside the document spec. The findings document stays at
+  `1.0` and is untouched: the two share an envelope identity, not a payload, so a single
+  number would have to move whenever either payload grew — telling every findings
+  consumer that something had changed when nothing had. `documentType` already says which
+  document is in hand, so it is the key the version is read beside. 1.4.0 and 1.5.0 each
+  grew this document while the number stayed at `1.0`, which is why the only consumer
+  probes for key presence rather than comparing versions.
+
 ## [1.5.0] - 2026-09-12
 
 ### Added

@@ -34,6 +34,19 @@ class ImportCheckerError(Exception):
 
 # Identity reported in the shared Dependably finding JSON envelope (schema v1).
 TOOL_NAME = "Dependably.pycheck"
+
+# ``schemaVersion`` of the FINDINGS document, and of that document only. It has
+# not moved since it shipped, because the findings payload has not changed.
+#
+# The sibling facts document (``--imports``) versions INDEPENDENTLY, in
+# ``import_facts.FACTS_SCHEMA_VERSION``. They share an envelope IDENTITY, not a
+# payload: one number covering both would have to move whenever either payload
+# grew, telling every findings consumer that something changed when nothing did
+# -- and a consumer still could not tell what the new number meant without
+# reading ``documentType`` first, which is the field that already partitions
+# them. MAJOR.MINOR, with the rule stated in readme.md beside the document spec:
+# MINOR for a purely additive change, MAJOR for anything a consumer written
+# against the older number could misread.
 SCHEMA_VERSION = "1.0"
 
 # pycheck's internal severities map onto the single shared ladder
