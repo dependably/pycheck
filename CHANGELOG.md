@@ -10,6 +10,13 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ### Added
 
+- **A stable `code` on every `unanalyzable` entry**, beside the existing human `reason`:
+  `unreadable`, `syntax-error`, `parse-error`, `analysis-error`, `internal-error`,
+  `symlinked-directory`, `unlistable-directory` (`import_facts.UNANALYZABLE_CODES`, and a
+  table in the readme). The reason prefixes were conventional and documented but not
+  machine-stable, so a consumer classifying a gap had to string-match prose that carries
+  an interpreter message. `code` is appended after `reason`, and both halves are chosen
+  where the failure happens rather than recovered from the text downstream.
 - **`--imports` reads `.pyi` stubs.** A directory scan picked up `.py`/`.pyw` only, so a
   stub landed in NO list — not `imports`, not `unanalyzable`, and in no count: a tree of
   `app.py` + `broken.py` + `stub.pyi` reported `"scanned": 2`. That is silence, and a
@@ -40,13 +47,16 @@ All notable changes to `pycheck` are documented here. The format is based on
   This package is published to the private Dependably registry ONLY, so the unqualified
   line was the wrong one: both now name the private index, and point at `~/.netrc` or
   `pip.conf` for credentials rather than embedding them in a URL.
-- **A stable `code` on every `unanalyzable` entry**, beside the existing human `reason`:
-  `unreadable`, `syntax-error`, `parse-error`, `analysis-error`, `internal-error`,
-  `symlinked-directory`, `unlistable-directory` (`import_facts.UNANALYZABLE_CODES`, and a
-  table in the readme). The reason prefixes were conventional and documented but not
-  machine-stable, so a consumer classifying a gap had to string-match prose that carries
-  an interpreter message. `code` is appended after `reason`, and both halves are chosen
-  where the failure happens rather than recovered from the text downstream.
+- **The version literals in the docs are checked, not just corrected.** The release bump
+  had left `INSTALL.md` on `1.5.0` — including two `pip install
+  dist/dependably_pycheck-1.5.0-*` commands naming artefacts `python -m build` no longer
+  produces — and the readme's canonical `--imports` sample printed `"toolVersion":
+  "1.5.0"` beside `"schemaVersion": "1.1"`, a pair no build has ever emitted.
+  `tests/unit/test_docs_consistency.py` now asserts that every envelope sample in the
+  readme carries this build's version and the schema constant its own `documentType`
+  selects, and that the INSTALL.md wheel filenames match `pyproject.toml`. `src/__init__.py`
+  was a third copy of the version (still `1.2.4`) and re-exports `checker.__version__`
+  instead.
 
 ### Changed
 
