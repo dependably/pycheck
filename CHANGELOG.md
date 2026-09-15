@@ -6,6 +6,8 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-09-14
+
 ### Added
 
 - **`--imports` reads `.pyi` stubs.** A directory scan picked up `.py`/`.pyw` only, so a
