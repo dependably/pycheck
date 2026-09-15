@@ -6,6 +6,18 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **`--imports` reads `.pyi` stubs.** A directory scan picked up `.py`/`.pyw` only, so a
+  stub landed in NO list — not `imports`, not `unanalyzable`, and in no count: a tree of
+  `app.py` + `broken.py` + `stub.pyi` reported `"scanned": 2`. That is silence, and a
+  consumer reading "nothing imports X" off a document that never looked at the file where
+  X is referenced draws exactly the negative this document exists to prevent. Stubs are
+  read through a SEPARATE suffix set (`FACTS_SUFFIXES`), so `--check` and `--cleanup`
+  discover the same files they always did — cleanup rewrites what it picks up, and a stub
+  is not a file this tool may edit. Naming a stub directly on the command line already
+  worked; this makes discovery agree with it.
+
 ## [1.5.0] - 2026-09-12
 
 ### Added

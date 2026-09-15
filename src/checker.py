@@ -1854,6 +1854,18 @@ def display_path(path: Path) -> str:
 
 PYTHON_SUFFIXES = (".py", ".pyw")
 
+# The suffixes the FACTS scan (``--imports``) reads: the executable ones plus
+# ``.pyi`` stubs. A SEPARATE set on purpose -- ``--cleanup`` rewrites the files
+# it picks up, and a stub is not a file this tool may edit (its imports feed a
+# type checker, and "unused" there means something else entirely). Widening only
+# the read-only mode keeps the rewriter's domain byte-identical while closing the
+# hole where a distribution referenced solely from a stub appeared in NO list:
+# not in ``imports``, not in ``unanalyzable``, and in no count -- silence, which
+# is the one outcome the facts document exists to prevent. A stub parses with
+# ``ast`` like any other module (naming one directly on the command line always
+# did), so this is a discovery change, not a capability one.
+FACTS_SUFFIXES = PYTHON_SUFFIXES + (".pyi",)
+
 # Reasons passed to ``discover_python_files``'s ``on_skip``: a directory the
 # walk did not look inside. ``--imports`` turns these into ``unanalyzable``
 # entries; the other modes ignore them, exactly as the old glob did.
@@ -1865,12 +1877,18 @@ def discover_python_files(
     directory_path: Path,
     recursive: bool,
     on_skip: Optional[Callable[[Path, str], None]] = None,
+    suffixes: Tuple[str, ...] = PYTHON_SUFFIXES,
 ) -> List[Path]:
-    """Return sorted .py/.pyw files under a directory, skipping vendored dirs.
+    """Return sorted Python files under a directory, skipping vendored dirs.
 
     Sorted, so a scan's file order never depends on filesystem iteration order.
-    Module-level so ``--imports`` scans exactly the same set of files, with the
-    same hidden/vendored-directory exclusions, that ``--check`` scans.
+    Module-level so every mode picks files -- and skips the same hidden/vendored
+    directories -- the same way.
+
+    ``suffixes`` is what a mode reads: ``PYTHON_SUFFIXES`` for
+    ``--check``/``--cleanup``, ``FACTS_SUFFIXES`` (which adds ``.pyi``) for the
+    read-only ``--imports``. The parameter exists so the rewriting modes cannot
+    inherit a widened set by accident.
 
     Walks with ``os.walk`` rather than ``Path.glob`` because glob is SILENT
     about what it could not look at: it swallows the ``OSError`` from an
@@ -1894,7 +1912,7 @@ def discover_python_files(
         # suffix test drops it from every mode with no `unanalyzable` entry --
         # a file vanishing unremarked, which is the one thing this document
         # exists to prevent. `glob("*.py")` matched it before this walk.
-        found.extend(root_path / name for name in filenames if name.endswith(PYTHON_SUFFIXES))
+        found.extend(root_path / name for name in filenames if name.endswith(suffixes))
     return sorted(found)
 
 

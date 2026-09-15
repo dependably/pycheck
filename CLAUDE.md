@@ -106,6 +106,14 @@ python src/checker.py --validate .
   no `documentType` means "findings document" (schema `1.0` predates the split).
   Sibling tools growing their own facts documents should follow this shape
   rather than inventing a second envelope.
+- **`--imports` reads `.pyi` stubs; the rewriting modes do not.** `FACTS_SUFFIXES`
+  (`checker.py`) is `PYTHON_SUFFIXES` plus `.pyi`, passed to
+  `discover_python_files` only from `import_facts._discover`. A stub's imports are
+  facts like any other module's, and leaving them out put a file in NEITHER list and
+  in no count -- silence, the one outcome this document must not produce. The set is
+  separate rather than widened because `--cleanup` edits every file discovery hands
+  it, and "unused" in a stub means something else entirely. A stub beside its
+  implementation is simply a second file entry: the document reports files.
 - **`unanalyzable` is load-bearing, not an afterthought.** A path that could not
   be read or parsed lands there with a `kind` and a reason and is counted in
   `summary`; the scan survives it and reports the rest. Absence of evidence is

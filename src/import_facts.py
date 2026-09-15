@@ -59,6 +59,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 try:  # flat layout (src/ on sys.path)
     from checker import (
         EXIT_OK,
+        FACTS_SUFFIXES,
         SCHEMA_VERSION,
         TOOL_NAME,
         __version__,
@@ -73,6 +74,7 @@ try:  # flat layout (src/ on sys.path)
 except ImportError:  # pragma: no cover - installed wheel layout (src.checker)
     from .checker import (
         EXIT_OK,
+        FACTS_SUFFIXES,
         SCHEMA_VERSION,
         TOOL_NAME,
         __version__,
@@ -738,16 +740,21 @@ def analyze_file(file_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[st
 def _discover(target: Path, recursive: bool, on_skip: Optional[Callable[[Path, str], None]] = None) -> List[Path]:
     """Files to scan: an explicitly named file whatever its suffix, else the tree.
 
-    A directory scan picks up ``.py``/``.pyw`` and skips the same hidden and
-    vendored directories ``--check`` skips. A file named on the command line is
-    read as asked -- silently skipping it would leave the consumer unable to
-    tell that nothing was searched. ``on_skip`` receives every directory the
-    walk could not or would not look inside, so the gap reaches the document.
+    A directory scan picks up ``FACTS_SUFFIXES`` -- ``.py``/``.pyw`` plus
+    ``.pyi`` stubs -- and skips the same hidden and vendored directories
+    ``--check`` skips. The stub suffix is READ here and nowhere else: a stub's
+    imports are facts like any other module's (a distribution may be referenced
+    only from one), while ``--cleanup``'s rewriter must never see the file, so
+    the widened set stops at this mode. A file named on the command line is read
+    as asked whatever its suffix -- silently skipping it would leave the
+    consumer unable to tell that nothing was searched. ``on_skip`` receives
+    every directory the walk could not or would not look inside, so the gap
+    reaches the document.
     """
     resolved = target.resolve()
     if resolved.is_dir():
         # Annotated: the flat/wheel import shim above is untyped to mypy.
-        found: List[Path] = discover_python_files(resolved, recursive, on_skip)
+        found: List[Path] = discover_python_files(resolved, recursive, on_skip, FACTS_SUFFIXES)
         return found
     return [resolved]
 

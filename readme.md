@@ -30,6 +30,8 @@ import-checker [--check | --cleanup | --validate | --imports] <target> [options]
 - `--imports` — export import facts as JSON for another tool (read-only, never a gate)
 
 `<target>` is a `.py`/`.pyw` file or a directory (directories recurse by default).
+A `--imports` directory scan also reads `.pyi` stubs — see
+[what a directory scan does not look at](#unanalyzable).
 
 Options:
 
@@ -435,8 +437,14 @@ document stays comparable across machines.
   than a failure, so they are *not* listed in `unanalyzable`.
 - **`--no-recursive`** scans the top level only; nothing below it is reported, because
   nothing below it was asked for.
-- Only `.py` and `.pyw` files are picked up by a directory scan. A file named directly on
-  the command line is read whatever its suffix.
+- **A `--imports` directory scan reads `.py`, `.pyw` and `.pyi`.** A stub's imports are
+  facts like any other module's, and a distribution referenced only from one used to be
+  in no list at all — not in `imports`, not in `unanalyzable`, and in no count, which is
+  silence rather than a negative. `--check` and `--cleanup` still read `.py`/`.pyw`
+  alone, deliberately: cleanup rewrites the files it picks up, and a stub is not a file
+  this tool may edit. A stub beside its implementation means both are listed, each with
+  its own sites — they are two files, and the document reports files.
+- A file named directly on the command line is read whatever its suffix.
 
 ## Validate mode and `.dependably`
 

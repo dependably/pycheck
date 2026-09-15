@@ -22,6 +22,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 from checker import (  # noqa: E402
+    FACTS_SUFFIXES,
     SKIP_SYMLINKED_DIR,
     SKIP_UNLISTABLE_DIR,
     _skip_walk_error,
@@ -833,6 +834,72 @@ class TestUnanalyzableDirectories:
         analyzed, unanalyzable = collect_imports(tmp_path)
         assert len(analyzed) == 1 and analyzed[0]["sites"] == []
         assert unanalyzable == []
+
+
+class TestStubFiles:
+    """``.pyi`` stubs: read by ``--imports``, invisible to the rewriting modes."""
+
+    def test_a_stub_is_scanned_like_any_other_module(self, tmp_path):
+        (tmp_path / "app.py").write_text("import yaml\n")
+        (tmp_path / "stub.pyi").write_text("from cryptography import x509\n")
+
+        analyzed, unanalyzable = collect_imports(tmp_path)
+
+        assert [Path(e["file"]).name for e in analyzed] == ["app.py", "stub.pyi"]
+        assert [site["module"] for site in analyzed[1]["sites"]] == ["cryptography"]
+        assert unanalyzable == []
+
+    def test_the_stub_is_in_a_list_and_in_the_count(self, tmp_path):
+        # The issue's reproduction: app.py + broken.py + stub.pyi reported
+        # "scanned": 2, with the stub in neither list -- silence, not a negative.
+        (tmp_path / "app.py").write_text("import yaml\n")
+        (tmp_path / "broken.py").write_text("def broken(:\n")
+        (tmp_path / "stub.pyi").write_text("import boto3\n")
+
+        analyzed, unanalyzable = collect_imports(tmp_path)
+        doc = build_imports_report(tmp_path, analyzed, unanalyzable, 0)
+
+        assert doc["summary"] == {
+            "scanned": 3,
+            "analyzed": 2,
+            "unanalyzable": 1,
+            "imports": 2,
+            "exitCode": 0,
+        }
+        listed = [Path(e["file"]).name for e in analyzed] + [Path(e["file"]).name for e in unanalyzable]
+        assert sorted(listed) == ["app.py", "broken.py", "stub.pyi"]
+
+    def test_a_stub_that_does_not_parse_is_unanalyzable_not_absent(self, tmp_path):
+        (tmp_path / "app.py").write_text("import yaml\n")
+        (tmp_path / "bad.pyi").write_text("def broken(:\n")
+
+        analyzed, unanalyzable = collect_imports(tmp_path)
+
+        assert [Path(e["file"]).name for e in analyzed] == ["app.py"]
+        assert [Path(e["file"]).name for e in unanalyzable] == ["bad.pyi"]
+        assert unanalyzable[0]["kind"] == "file"
+
+    def test_the_rewriting_modes_do_not_see_stubs(self, tmp_path):
+        # --cleanup edits every file discovery hands it, so the widened suffix
+        # set must stop at --imports. Pinned on the default, which is what
+        # --check/--cleanup call.
+        (tmp_path / "app.py").write_text("import yaml\n")
+        (tmp_path / "stub.pyi").write_text("import boto3\n")
+
+        assert [f.name for f in discover_python_files(tmp_path, True)] == ["app.py"]
+        assert [f.name for f in discover_python_files(tmp_path, True, None, FACTS_SUFFIXES)] == [
+            "app.py",
+            "stub.pyi",
+        ]
+
+    def test_a_stub_beside_its_implementation_is_a_second_file(self, tmp_path):
+        (tmp_path / "mod.py").write_text("import yaml\n")
+        (tmp_path / "mod.pyi").write_text("import yaml\n")
+
+        analyzed, _ = collect_imports(tmp_path)
+
+        # Two files, two entries: the document reports files, not modules.
+        assert [Path(e["file"]).name for e in analyzed] == ["mod.py", "mod.pyi"]
 
 
 class TestDocument:
