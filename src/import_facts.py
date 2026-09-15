@@ -21,7 +21,7 @@ name to the distribution that ships it (``PyYAML`` -> ``yaml``) needs installed
 metadata and belongs to the consumer, not here.
 
 **``unanalyzable`` is load-bearing.** A file that could not be read or parsed is
-reported with a reason, never silently skipped -- "nothing imports X" is only
+reported with a stable ``code`` and a human ``reason``, never silently skipped -- "nothing imports X" is only
 evidence when the search actually ran over every file. A directory scan that
 hits an unparseable file still succeeds and reports every other file. The same
 goes for whole DIRECTORIES the walk could not list or would not follow: they are
@@ -58,10 +58,13 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:  # flat layout (src/ on sys.path)
     from checker import (
+        CODE_SYMLINKED_DIRECTORY,
+        CODE_UNLISTABLE_DIRECTORY,
         EXIT_OK,
         FACTS_SUFFIXES,
         SCHEMA_VERSION,
         TOOL_NAME,
+        UnanalyzablePath,
         __version__,
         _cast_type_arg,
         _collect_cast_aliases,
@@ -73,10 +76,13 @@ try:  # flat layout (src/ on sys.path)
     )
 except ImportError:  # pragma: no cover - installed wheel layout (src.checker)
     from .checker import (
+        CODE_SYMLINKED_DIRECTORY,
+        CODE_UNLISTABLE_DIRECTORY,
         EXIT_OK,
         FACTS_SUFFIXES,
         SCHEMA_VERSION,
         TOOL_NAME,
+        UnanalyzablePath,
         __version__,
         _cast_type_arg,
         _collect_cast_aliases,
@@ -119,6 +125,32 @@ _OrderedResolution = Tuple[Tuple[int, int, str, str, str], Dict[str, Any]]
 # ``kind`` values for an ``unanalyzable`` entry: what the scan could not read.
 KIND_FILE = "file"
 KIND_DIRECTORY = "directory"
+
+# STABLE codes for an ``unanalyzable`` entry -- the value a consumer branches
+# on. The prose ``reason`` beside each one carries the interpreter's own message
+# and is free to be reworded; the code is not. They are a CLOSED set, enumerated
+# in ``UNANALYZABLE_CODES`` and in the readme, exactly as the findings document
+# enumerates its rule ids: degradation handling is the thing most likely to be
+# written against this field, and asking a consumer to string-match
+# ``reason.startswith("syntax error:")`` makes that handling break on a
+# rewording it cannot see coming. The file codes say how far the tool got; the
+# two directory codes come from the walk (``checker``) and are re-exported here
+# so the whole registry reads in one place.
+CODE_UNREADABLE = "unreadable"  # the bytes could not be read (I/O)
+CODE_SYNTAX_ERROR = "syntax-error"  # ast.parse rejected it as Python
+CODE_PARSE_ERROR = "parse-error"  # ast.parse failed some other way
+CODE_ANALYSIS_ERROR = "analysis-error"  # it parsed; extracting the facts failed
+CODE_INTERNAL_ERROR = "internal-error"  # a defect here, reported rather than raised
+
+UNANALYZABLE_CODES = (
+    CODE_UNREADABLE,
+    CODE_SYNTAX_ERROR,
+    CODE_PARSE_ERROR,
+    CODE_ANALYSIS_ERROR,
+    CODE_INTERNAL_ERROR,
+    CODE_SYMLINKED_DIRECTORY,
+    CODE_UNLISTABLE_DIRECTORY,
+)
 
 # A site plus its sort key: (statement line, position within the statement,
 # kind, qualified). The key is interpreter-independent -- see collect_file_facts.
@@ -697,20 +729,23 @@ def _read_source(file_path: Path) -> str:
             return handle.read()
 
 
-def analyze_file(file_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """``(facts, None)`` for an analyzed file, ``(None, reason)`` for an unanalyzable one.
+def analyze_file(file_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[UnanalyzablePath]]:
+    """``(facts, None)`` for an analyzed file, ``(None, failure)`` for an unanalyzable one.
 
     ``facts`` is the file's payload minus its path: its ``sites`` and its
     ``dynamicResolution`` records, both of which the caller copies into the
     document under the file entry.
 
-    Three guarded steps, each with its own reason, because a consumer that sees
-    a file in ``unanalyzable`` should be able to tell how far the tool got:
-    ``unreadable:`` (I/O), ``syntax error:`` / ``parse error:`` (``ast.parse``),
-    and ``analysis error:`` (the fact extraction itself -- a file can parse and
-    still be too deeply nested to walk). The extraction is INSIDE the guard on
-    purpose: raising past this function would break its own contract, and the
-    caller's last-resort handler would have to describe a failure it cannot see.
+    Three guarded steps, each with its OWN code and reason, because a consumer
+    that sees a file in ``unanalyzable`` should be able to tell how far the tool
+    got: ``unreadable`` (I/O), ``syntax-error`` / ``parse-error``
+    (``ast.parse``), and ``analysis-error`` (the fact extraction itself -- a file
+    can parse and still be too deeply nested to walk). The code is the stable
+    half of the pair and the reason is the human half; the code is chosen HERE,
+    where the failure happens, so nothing downstream has to recover it by
+    reading the prose. The extraction is INSIDE the guard on purpose: raising
+    past this function would break its own contract, and the caller's last-resort
+    handler would have to describe a failure it cannot see.
 
     The reason never embeds an absolute path or anything else machine-specific:
     the same tree must produce the same document on any machine.
@@ -719,22 +754,22 @@ def analyze_file(file_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[st
         # latin-1 decodes any byte string, so a read only fails on I/O.
         source = _read_source(file_path)
     except OSError as exc:
-        return None, f"unreadable: {exc.strerror or type(exc).__name__}"
+        return None, UnanalyzablePath(CODE_UNREADABLE, f"unreadable: {exc.strerror or type(exc).__name__}")
     try:
         tree = ast.parse(source, filename=str(file_path))
     except SyntaxError as exc:
         where = f" (line {exc.lineno})" if exc.lineno else ""
-        return None, f"syntax error: {exc.msg}{where}"
+        return None, UnanalyzablePath(CODE_SYNTAX_ERROR, f"syntax error: {exc.msg}{where}")
     except (ValueError, RecursionError, MemoryError) as exc:
         # e.g. a source string containing null bytes, or pathological nesting.
-        return None, f"parse error: {type(exc).__name__}"
+        return None, UnanalyzablePath(CODE_PARSE_ERROR, f"parse error: {type(exc).__name__}")
     try:
         sites = collect_file_facts(tree)
         return {"sites": sites, "dynamicResolution": collect_dynamic_resolution(tree, sites)}, None
     except (RecursionError, MemoryError) as exc:
         # A parseable file can still be too deep to walk (a 600-branch if/elif
         # chain nests 600 AST levels). Never let that become "imports nothing".
-        return None, f"analysis error: {type(exc).__name__}"
+        return None, UnanalyzablePath(CODE_ANALYSIS_ERROR, f"analysis error: {type(exc).__name__}")
 
 
 def _discover(target: Path, recursive: bool, on_skip: Optional[Callable[[Path, str], None]] = None) -> List[Path]:
@@ -772,24 +807,40 @@ def collect_imports(target: Path, recursive: bool = True) -> Tuple[List[Dict[str
     would vanish from both lists -- the consumer would see no import of what
     they contain and could read that as a negative, which is the one conclusion
     this document exists to prevent.
+
+    Every entry carries a stable ``code`` from ``UNANALYZABLE_CODES`` beside its
+    prose ``reason``; both come from where the failure happened, never from
+    re-reading the prose here.
     """
     analyzed: List[Dict[str, Any]] = []
     unanalyzable: List[Dict[str, str]] = []
 
-    def skipped(path: Path, reason: str) -> None:
-        unanalyzable.append({"file": display_path(path), "kind": KIND_DIRECTORY, "reason": reason})
+    def entry(path: Path, kind: str, failure: UnanalyzablePath) -> Dict[str, str]:
+        # ``code`` is appended after ``reason``: every key released earlier keeps
+        # its name, value and position, so an older consumer reads the same
+        # document it always did.
+        return {
+            "file": display_path(path),
+            "kind": kind,
+            "reason": failure.reason,
+            "code": failure.code,
+        }
+
+    def skipped(path: Path, failure: UnanalyzablePath) -> None:
+        unanalyzable.append(entry(path, KIND_DIRECTORY, failure))
 
     for file_path in _discover(target, recursive, skipped):
         try:
-            facts, reason = analyze_file(file_path)
+            facts, failure = analyze_file(file_path)
         except Exception as exc:  # pragma: no cover - defensive: report, never abort
-            facts, reason = None, f"error: {type(exc).__name__}"
+            facts = None
+            failure = UnanalyzablePath(CODE_INTERNAL_ERROR, f"error: {type(exc).__name__}")
         if facts is None:
-            # A reason always accompanies a missing payload (analyze_file's
+            # A failure always accompanies a missing payload (analyze_file's
             # contract). The fallback is stated rather than asserted: a file in
             # neither list is the one outcome this document must never produce.
-            fallback = reason or "analysis error: no facts returned"
-            unanalyzable.append({"file": display_path(file_path), "kind": KIND_FILE, "reason": fallback})
+            fallback = failure or UnanalyzablePath(CODE_INTERNAL_ERROR, "error: no facts returned")
+            unanalyzable.append(entry(file_path, KIND_FILE, fallback))
         else:
             analyzed.append({"file": display_path(file_path), **facts})
     # Skipped directories arrive in walk order; sort so the document does not

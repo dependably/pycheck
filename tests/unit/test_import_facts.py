@@ -32,7 +32,15 @@ from checker import (  # noqa: E402
     setup_argument_parser,
 )
 from import_facts import (  # noqa: E402
+    CODE_ANALYSIS_ERROR,
+    CODE_INTERNAL_ERROR,
+    CODE_PARSE_ERROR,
+    CODE_SYMLINKED_DIRECTORY,
+    CODE_SYNTAX_ERROR,
+    CODE_UNLISTABLE_DIRECTORY,
+    CODE_UNREADABLE,
     DOCUMENT_TYPE,
+    UNANALYZABLE_CODES,
     analyze_file,
     build_imports_report,
     collect_dynamic_resolution,
@@ -645,8 +653,10 @@ class TestUnanalyzableFiles:
     def test_syntax_error_is_reported_with_a_reason(self, tmp_path):
         bad = tmp_path / "bad.py"
         bad.write_text("def broken(:\n")
-        assert analyze_file(bad)[0] is None
-        assert "syntax error" in analyze_file(bad)[1]
+        facts, failure = analyze_file(bad)
+        assert facts is None
+        assert failure.code == CODE_SYNTAX_ERROR
+        assert "syntax error" in failure.reason
 
     def test_a_directory_scan_survives_an_unparseable_file(self, tmp_path):
         (tmp_path / "good.py").write_text("import yaml\n")
@@ -663,22 +673,24 @@ class TestUnanalyzableFiles:
     def test_null_bytes_are_reported_not_raised(self, tmp_path):
         binary = tmp_path / "binary.py"
         binary.write_bytes(b"import os\x00\n")
-        sites_found, reason = analyze_file(binary)
+        sites_found, failure = analyze_file(binary)
         assert sites_found is None
-        assert reason.startswith("parse error") or reason.startswith("syntax error")
+        assert failure.code in (CODE_PARSE_ERROR, CODE_SYNTAX_ERROR)
+        assert failure.reason.startswith("parse error") or failure.reason.startswith("syntax error")
 
     def test_an_unreadable_file_is_reported_not_raised(self, tmp_path):
-        missing, reason = analyze_file(tmp_path / "gone.py")
+        missing, failure = analyze_file(tmp_path / "gone.py")
         assert missing is None
-        assert reason.startswith("unreadable:")
+        assert failure.code == CODE_UNREADABLE
+        assert failure.reason.startswith("unreadable:")
 
     def test_a_non_utf8_file_still_analyzes(self, tmp_path):
         # latin-1 fallback, same as --check: an encoding quirk is not a reason
         # to drop a file's imports from the report.
         latin1 = tmp_path / "latin1.py"
         latin1.write_bytes("import yaml  # caf\xe9\n".encode("latin-1"))
-        found, reason = analyze_file(latin1)
-        assert reason is None
+        found, failure = analyze_file(latin1)
+        assert failure is None
         assert [s["module"] for s in found["sites"]] == ["yaml"]
         assert found["dynamicResolution"] == []
 
@@ -703,9 +715,9 @@ class TestUnanalyzableFiles:
         good = tmp_path / "x.py"
         good.write_text("import yaml\n")
         with patch("import_facts.collect_file_facts", side_effect=RecursionError()):
-            found, reason = analyze_file(good)
+            found, failure = analyze_file(good)
         assert found is None
-        assert reason == "analysis error: RecursionError"
+        assert failure == (CODE_ANALYSIS_ERROR, "analysis error: RecursionError")
 
     def test_a_parse_failure_that_is_not_a_syntax_error_is_reported(self, tmp_path):
         # ValueError (null bytes on <= 3.11) and MemoryError (a pathological
@@ -715,9 +727,9 @@ class TestUnanalyzableFiles:
         good.write_text("import yaml\n")
         for error in (ValueError("null bytes"), MemoryError()):
             with patch("import_facts.ast.parse", side_effect=error):
-                found, reason = analyze_file(good)
+                found, failure = analyze_file(good)
             assert found is None
-            assert reason == "parse error: %s" % type(error).__name__
+            assert failure == (CODE_PARSE_ERROR, "parse error: %s" % type(error).__name__)
 
 
 class TestUnanalyzableDirectories:
@@ -773,13 +785,13 @@ class TestUnanalyzableDirectories:
         # Deterministic everywhere, including as root: the handler is what
         # os.walk calls, so pin it directly.
         seen = []
-        handler = _skip_walk_error(lambda p, r: seen.append((str(p), r)))
+        handler = _skip_walk_error(lambda path, failure: seen.append((str(path), failure)))
         handler(OSError(13, "Permission denied", "/nope/blocked"))
-        assert seen == [("/nope/blocked", "unlistable directory: Permission denied")]
+        assert seen == [("/nope/blocked", (CODE_UNLISTABLE_DIRECTORY, "unlistable directory: Permission denied"))]
 
     def test_an_error_without_a_filename_is_not_reported_as_a_path(self):
         seen = []
-        _skip_walk_error(lambda p, r: seen.append((str(p), r)))(OSError("no filename"))
+        _skip_walk_error(lambda path, failure: seen.append((str(path), failure)))(OSError("no filename"))
         assert seen == []
 
     def test_hidden_and_vendored_directories_are_excluded_by_policy(self, tmp_path):
@@ -803,7 +815,7 @@ class TestUnanalyzableDirectories:
         (tmp_path / "linked").symlink_to(sub, target_is_directory=True)
 
         skips = []
-        with_callback = discover_python_files(tmp_path, True, lambda p, r: skips.append(p))
+        with_callback = discover_python_files(tmp_path, True, lambda path, failure: skips.append(path))
 
         assert discover_python_files(tmp_path, True) == with_callback
         assert [p.name for p in skips] == ["linked"]
@@ -827,13 +839,110 @@ class TestUnanalyzableDirectories:
     def test_reason_carries_no_machine_specific_path(self, tmp_path):
         bad = tmp_path / "bad.py"
         bad.write_text("def broken(:\n")
-        assert str(tmp_path) not in analyze_file(bad)[1]
+        assert str(tmp_path) not in analyze_file(bad)[1].reason
 
     def test_an_analyzed_file_with_no_imports_is_still_listed(self, tmp_path):
         (tmp_path / "empty.py").write_text("x = 1\n")
         analyzed, unanalyzable = collect_imports(tmp_path)
         assert len(analyzed) == 1 and analyzed[0]["sites"] == []
         assert unanalyzable == []
+
+
+class TestUnanalyzableCodes:
+    """The stable half of an ``unanalyzable`` entry: a code, not a sentence."""
+
+    def test_the_registry_is_a_closed_set_without_duplicates(self):
+        assert len(set(UNANALYZABLE_CODES)) == len(UNANALYZABLE_CODES)
+        assert CODE_INTERNAL_ERROR in UNANALYZABLE_CODES
+
+    def test_a_syntax_error_carries_the_code_beside_the_prose(self, tmp_path):
+        (tmp_path / "bad.py").write_text("def broken(:\n")
+
+        _, unanalyzable = collect_imports(tmp_path)
+
+        assert unanalyzable[0]["code"] == CODE_SYNTAX_ERROR
+        assert unanalyzable[0]["reason"].startswith("syntax error:")
+
+    def test_an_unreadable_file_carries_its_code(self, tmp_path):
+        # analyze_file's I/O arm, reached through the real document path.
+        (tmp_path / "ok.py").write_text("import yaml\n")
+        with patch("import_facts._read_source", side_effect=OSError(13, "Permission denied")):
+            _, unanalyzable = collect_imports(tmp_path)
+
+        assert unanalyzable[0]["code"] == CODE_UNREADABLE
+
+    def test_an_analysis_failure_carries_its_code(self, tmp_path):
+        (tmp_path / "ok.py").write_text("import yaml\n")
+        with patch("import_facts.collect_file_facts", side_effect=RecursionError()):
+            _, unanalyzable = collect_imports(tmp_path)
+
+        assert unanalyzable[0]["code"] == CODE_ANALYSIS_ERROR
+
+    def test_a_failure_analyze_file_never_promised_is_an_internal_error(self, tmp_path):
+        # The defensive arm: a defect in this module is REPORTED, not raised,
+        # and it is not dressed up as one of the honest failure modes.
+        (tmp_path / "ok.py").write_text("import yaml\n")
+        with patch("import_facts.analyze_file", side_effect=TypeError("boom")):
+            _, unanalyzable = collect_imports(tmp_path)
+
+        assert unanalyzable[0]["code"] == CODE_INTERNAL_ERROR
+        assert unanalyzable[0]["kind"] == "file"
+
+    def test_a_missing_payload_with_no_failure_is_still_reported(self, tmp_path):
+        # analyze_file's contract says a failure accompanies a missing payload;
+        # the fallback is stated rather than asserted, because a file in neither
+        # list is the one outcome this document must never produce.
+        (tmp_path / "ok.py").write_text("import yaml\n")
+        with patch("import_facts.analyze_file", return_value=(None, None)):
+            analyzed, unanalyzable = collect_imports(tmp_path)
+
+        assert analyzed == []
+        assert unanalyzable[0]["code"] == CODE_INTERNAL_ERROR
+
+    def test_a_symlinked_directory_carries_its_code(self, tmp_path):
+        external = tmp_path / "external"
+        external.mkdir()
+        (external / "ext.py").write_text("import django\n")
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "linked").symlink_to(external, target_is_directory=True)
+
+        _, unanalyzable = collect_imports(project)
+
+        assert unanalyzable[0]["code"] == CODE_SYMLINKED_DIRECTORY
+        assert unanalyzable[0]["kind"] == "directory"
+
+    @requires_unprivileged_posix
+    def test_an_unlistable_directory_carries_its_code(self, tmp_path):
+        blocked = tmp_path / "blocked"
+        blocked.mkdir()
+        (blocked / "hidden.py").write_text("import boto3\n")
+        os.chmod(blocked, 0o000)
+        try:
+            _, unanalyzable = collect_imports(tmp_path)
+        finally:
+            os.chmod(blocked, 0o755)
+
+        assert unanalyzable[0]["code"] == CODE_UNLISTABLE_DIRECTORY
+
+    def test_every_emitted_code_is_in_the_registry(self, tmp_path):
+        # A code the registry does not list is a code no consumer can handle.
+        (tmp_path / "bad.py").write_text("def broken(:\n")
+        (tmp_path / "linked").symlink_to(tmp_path / "external", target_is_directory=True)
+        (tmp_path / "external").mkdir()
+
+        _, unanalyzable = collect_imports(tmp_path)
+
+        assert len(unanalyzable) == 2
+        assert all(e["code"] in UNANALYZABLE_CODES for e in unanalyzable)
+
+    def test_the_code_is_appended_after_the_keys_that_shipped_before_it(self, tmp_path):
+        # Additive: an older consumer reads the same keys, in the same order.
+        (tmp_path / "bad.py").write_text("def broken(:\n")
+
+        _, unanalyzable = collect_imports(tmp_path)
+
+        assert list(unanalyzable[0]) == ["file", "kind", "reason", "code"]
 
 
 class TestStubFiles:

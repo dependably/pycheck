@@ -115,12 +115,20 @@ python src/checker.py --validate .
   it, and "unused" in a stub means something else entirely. A stub beside its
   implementation is simply a second file entry: the document reports files.
 - **`unanalyzable` is load-bearing, not an afterthought.** A path that could not
-  be read or parsed lands there with a `kind` and a reason and is counted in
-  `summary`; the scan survives it and reports the rest. Absence of evidence is
+  be read or parsed lands there with a `kind`, a human `reason` and a stable
+  `code`, and is counted in `summary`; the scan survives it and reports the rest. Absence of evidence is
   only a negative if the search ran — a silently skipped path would let the
   consumer claim "nothing references this" about code nobody read. Reasons carry
   no machine-specific path (a `SyntaxError`'s `msg` + `lineno`, never
-  `str(exc)`). `analyze_file` guards all three steps (read / parse / extract) so
+  `str(exc)`). **`code` is the half a consumer branches on and `reason` is the
+  half a person reads**: the prose carries an interpreter message and may be
+  reworded, so the closed `UNANALYZABLE_CODES` set exists to keep degradation
+  handling off `reason.startswith(...)` — the findings document's `ruleId`
+  registry is the bar. Both halves are chosen where the failure happens
+  (`UnanalyzablePath`, returned by `analyze_file` and passed through
+  `discover_python_files`'s `on_skip`), never re-derived from the prose
+  downstream; `code` is APPENDED after `reason`, so an older consumer reads an
+  unchanged entry. `analyze_file` guards all three steps (read / parse / extract) so
   it can never raise past its own contract: a file that parses but is too deeply
   nested to walk is `analysis error: RecursionError`, never "analyzed, imports
   nothing". Those arms are pinned by patched tests rather than by whichever

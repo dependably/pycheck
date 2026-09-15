@@ -242,7 +242,12 @@ def load(path: "safe_load") -> None:
     }
   ],
   "unanalyzable": [
-    { "file": "broken.py", "kind": "file", "reason": "syntax error: invalid syntax (line 1)" }
+    {
+      "file": "broken.py",
+      "kind": "file",
+      "reason": "syntax error: invalid syntax (line 1)",
+      "code": "syntax-error"
+    }
   ]
 }
 ```
@@ -401,24 +406,40 @@ would make a narrowed view look quieter than the facts warrant.
 
 ### `unanalyzable`
 
-Every path the scan could not read appears in `unanalyzable` with a `kind` and a `reason`,
-and is counted in `summary`. A scan that hits one still succeeds and reports everything
-else.
+Every path the scan could not read appears in `unanalyzable` with a `kind`, a human
+`reason` and a machine-stable `code`, and is counted in `summary`. A scan that hits one
+still succeeds and reports everything else.
 
 ```json
 "unanalyzable": [
-  { "file": "app/broken.py",  "kind": "file",      "reason": "syntax error: invalid syntax (line 12)" },
-  { "file": "app/locked.py",  "kind": "file",      "reason": "unreadable: Permission denied" },
-  { "file": "app/huge.py",    "kind": "file",      "reason": "analysis error: RecursionError" },
-  { "file": "vendor",         "kind": "directory", "reason": "symlinked directory not followed" },
-  { "file": "private",        "kind": "directory", "reason": "unlistable directory: Permission denied" }
+  { "file": "app/broken.py", "kind": "file",      "reason": "syntax error: invalid syntax (line 12)", "code": "syntax-error" },
+  { "file": "app/locked.py", "kind": "file",      "reason": "unreadable: Permission denied",          "code": "unreadable" },
+  { "file": "app/huge.py",   "kind": "file",      "reason": "analysis error: RecursionError",         "code": "analysis-error" },
+  { "file": "vendor",        "kind": "directory", "reason": "symlinked directory not followed",       "code": "symlinked-directory" },
+  { "file": "private",       "kind": "directory", "reason": "unlistable directory: Permission denied","code": "unlistable-directory" }
 ]
 ```
 
-`kind: "file"` reasons say how far the tool got — `unreadable:` (I/O), `syntax error:` /
-`parse error:` (it would not parse), `analysis error:` (it parsed but was too deeply
-nested to walk). `kind: "directory"` means a whole directory was not searched, so the
-files inside it are in neither list.
+**Branch on `code`, read `reason`.** The two answer different questions and only one of
+them is a contract. `reason` is prose for a person and carries the interpreter's own
+message, so its wording can change between releases. `code` is a closed, stable set —
+this is the same bar the findings document's `ruleId` registry sets, and `unanalyzable`
+is exactly the field a consumer's degradation handling is written against.
+
+| `code` | `kind` | What happened |
+| ------ | ------ | ------------- |
+| `unreadable` | `file` | The bytes could not be read (I/O, permissions). |
+| `syntax-error` | `file` | `ast.parse` rejected it as Python — the reason names the line. |
+| `parse-error` | `file` | `ast.parse` failed some other way (null bytes, pathological nesting). |
+| `analysis-error` | `file` | It parsed; extracting the facts failed (e.g. too deeply nested to walk). |
+| `internal-error` | `file` | A defect in pycheck, reported rather than raised — a file is never dropped to hide one. |
+| `symlinked-directory` | `directory` | A symlinked directory the walk did not follow. |
+| `unlistable-directory` | `directory` | A directory the walk could not list. |
+
+`kind: "directory"` means a whole directory was not searched, so the files inside it are
+in neither list. The set of codes only ever grows, and a new one arrives with a
+`schemaVersion` MINOR bump — treat an unrecognised code as "this path was not analyzed",
+which is the fact every entry in this list carries.
 
 This is the part that matters most: absence of evidence is only a negative if the search
 actually ran. A path silently skipped would let a consumer conclude "nothing references

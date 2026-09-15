@@ -15,7 +15,7 @@ import shutil
 import sys
 import tokenize
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 __version__ = "1.5.0"
 
@@ -1866,17 +1866,39 @@ PYTHON_SUFFIXES = (".py", ".pyw")
 # did), so this is a discovery change, not a capability one.
 FACTS_SUFFIXES = PYTHON_SUFFIXES + (".pyi",)
 
-# Reasons passed to ``discover_python_files``'s ``on_skip``: a directory the
-# walk did not look inside. ``--imports`` turns these into ``unanalyzable``
-# entries; the other modes ignore them, exactly as the old glob did.
+
+class UnanalyzablePath(NamedTuple):
+    """Why one path could not be analyzed: a stable ``code`` and a human ``reason``.
+
+    Two fields because they answer two different questions, and only one of them
+    is a contract. ``reason`` is prose for a person -- it carries an interpreter
+    message (``invalid syntax (line 12)``, ``Permission denied``) and is free to
+    change wording. ``code`` is what a consumer BRANCHES on: a closed, stable set
+    (``import_facts.UNANALYZABLE_CODES``), so degradation handling never has to
+    string-match a sentence. The findings document already sets that bar with its
+    rule-id registry; the facts document's ``unanalyzable`` is exactly the field a
+    consumer's degradation handling depends on, so it gets the same treatment.
+    """
+
+    code: str
+    reason: str
+
+
+# Codes and reasons for a directory the walk did not look inside, passed to
+# ``discover_python_files``'s ``on_skip``. ``--imports`` turns these into
+# ``unanalyzable`` entries; the other modes ignore them, exactly as the old glob
+# did. The file-level codes live with the document in ``import_facts``, which
+# owns the whole registry.
 SKIP_SYMLINKED_DIR = "symlinked directory not followed"
 SKIP_UNLISTABLE_DIR = "unlistable directory"
+CODE_SYMLINKED_DIRECTORY = "symlinked-directory"
+CODE_UNLISTABLE_DIRECTORY = "unlistable-directory"
 
 
 def discover_python_files(
     directory_path: Path,
     recursive: bool,
-    on_skip: Optional[Callable[[Path, str], None]] = None,
+    on_skip: Optional[Callable[[Path, UnanalyzablePath], None]] = None,
     suffixes: Tuple[str, ...] = PYTHON_SUFFIXES,
 ) -> List[Path]:
     """Return sorted Python files under a directory, skipping vendored dirs.
@@ -1884,6 +1906,10 @@ def discover_python_files(
     Sorted, so a scan's file order never depends on filesystem iteration order.
     Module-level so every mode picks files -- and skips the same hidden/vendored
     directories -- the same way.
+
+    ``on_skip(path, UnanalyzablePath(code, reason))`` reports each directory the
+    walk could not or would not look inside -- structured, so the consumer-facing
+    code travels with the prose instead of being re-derived from it downstream.
 
     ``suffixes`` is what a mode reads: ``PYTHON_SUFFIXES`` for
     ``--check``/``--cleanup``, ``FACTS_SUFFIXES`` (which adds ``.pyi``) for the
@@ -1893,9 +1919,9 @@ def discover_python_files(
     Walks with ``os.walk`` rather than ``Path.glob`` because glob is SILENT
     about what it could not look at: it swallows the ``OSError`` from an
     unreadable directory and never descends a symlinked one, so those files
-    simply vanish from the scan. ``on_skip(path, reason)`` reports each such
-    directory, which is how ``--imports`` can put it in ``unanalyzable``
-    instead of letting a consumer read "no import of X" as evidence. Passing
+    simply vanish from the scan. ``on_skip`` is how ``--imports`` can put such a
+    directory in ``unanalyzable`` instead of letting a consumer read "no import
+    of X" as evidence. Passing
     no callback (``--check`` / ``--cleanup``) keeps the old silent behaviour,
     and the returned file list is identical either way.
 
@@ -1920,7 +1946,7 @@ def _walkable_dirs(
     root: Path,
     dirnames: List[str],
     recursive: bool,
-    on_skip: Optional[Callable[[Path, str], None]],
+    on_skip: Optional[Callable[[Path, UnanalyzablePath], None]],
 ) -> List[str]:
     """Subdirectories to descend into, reporting the ones deliberately skipped.
 
@@ -1938,19 +1964,23 @@ def _walkable_dirs(
         child = root / name
         if child.is_symlink():
             if on_skip is not None:
-                on_skip(child, SKIP_SYMLINKED_DIR)
+                on_skip(child, UnanalyzablePath(CODE_SYMLINKED_DIRECTORY, SKIP_SYMLINKED_DIR))
             continue
         keep.append(name)
     return keep
 
 
-def _skip_walk_error(on_skip: Optional[Callable[[Path, str], None]]) -> Callable[[OSError], None]:
+def _skip_walk_error(on_skip: Optional[Callable[[Path, UnanalyzablePath], None]]) -> Callable[[OSError], None]:
     """``os.walk`` error handler that reports an unlistable directory."""
 
     def handle(error: OSError) -> None:
         if on_skip is None or not error.filename:
             return
-        on_skip(Path(str(error.filename)), f"{SKIP_UNLISTABLE_DIR}: {error.strerror or type(error).__name__}")
+        detail = error.strerror or type(error).__name__
+        on_skip(
+            Path(str(error.filename)),
+            UnanalyzablePath(CODE_UNLISTABLE_DIRECTORY, f"{SKIP_UNLISTABLE_DIR}: {detail}"),
+        )
 
     return handle
 

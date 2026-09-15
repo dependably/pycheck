@@ -17,6 +17,13 @@ All notable changes to `pycheck` are documented here. The format is based on
   discover the same files they always did — cleanup rewrites what it picks up, and a stub
   is not a file this tool may edit. Naming a stub directly on the command line already
   worked; this makes discovery agree with it.
+- **A stable `code` on every `unanalyzable` entry**, beside the existing human `reason`:
+  `unreadable`, `syntax-error`, `parse-error`, `analysis-error`, `internal-error`,
+  `symlinked-directory`, `unlistable-directory` (`import_facts.UNANALYZABLE_CODES`, and a
+  table in the readme). The reason prefixes were conventional and documented but not
+  machine-stable, so a consumer classifying a gap had to string-match prose that carries
+  an interpreter message. `code` is appended after `reason`, and both halves are chosen
+  where the failure happens rather than recovered from the text downstream.
 
 ## [1.5.0] - 2026-09-12
 
