@@ -12,11 +12,19 @@ for CI.
 
 Requires Python 3.9 or later.
 
+`Dependably.pycheck` is published to the **private Dependably registry**, never to public
+PyPI, so an install has to name that index:
+
 ```bash
-pip install Dependably.pycheck
+pip install --index-url https://dependably.northwardlabs.ca/simple/ Dependably.pycheck
 ```
 
-This installs the `import-checker` command (also available as `python-import-checker`).
+Put the credentials in `~/.netrc` (`chmod 600`) rather than in the URL, or point
+`PIP_CONFIG_FILE` at a `pip.conf` that sets the index once — see
+[INSTALL.md](INSTALL.md) for both, and for installing from source.
+
+This installs the `pycheck` command, with `import-checker` and
+`python-import-checker` as backward-compatible aliases for the same entry point.
 
 ## Usage
 
@@ -30,6 +38,8 @@ import-checker [--check | --cleanup | --validate | --imports] <target> [options]
 - `--imports` — export import facts as JSON for another tool (read-only, never a gate)
 
 `<target>` is a `.py`/`.pyw` file or a directory (directories recurse by default).
+A `--imports` directory scan also reads `.pyi` stubs — see
+[what a directory scan does not look at](#unanalyzable).
 
 Options:
 
@@ -126,7 +136,7 @@ schema, so every tool in the suite parses the same way:
 ```json
 {
   "tool": "Dependably.pycheck",
-  "toolVersion": "1.5.0",
+  "toolVersion": "1.6.0",
   "schemaVersion": "1.0",
   "target": "src",
   "summary": {
@@ -174,7 +184,9 @@ document type**: the same envelope identity every Dependably tool shares (`tool`
 `imports`, and an explicit `documentType` discriminator so a consumer never has to guess
 the payload from whichever key happens to be present. A document with no `documentType`
 is a findings document (schema `1.0` predates the split, and the findings envelope is
-unchanged).
+unchanged). The identity keys are shared; their VALUES are not — `schemaVersion` is the
+version of the document in hand, and the two types
+[version independently](#schemaversion-what-moves-it-and-when).
 
 ### The document
 
@@ -192,8 +204,8 @@ def load(path: "safe_load") -> None:
 ```json
 {
   "tool": "Dependably.pycheck",
-  "toolVersion": "1.5.0",
-  "schemaVersion": "1.0",
+  "toolVersion": "1.6.0",
+  "schemaVersion": "1.1",
   "documentType": "imports",
   "target": ".",
   "summary": {
@@ -240,7 +252,12 @@ def load(path: "safe_load") -> None:
     }
   ],
   "unanalyzable": [
-    { "file": "broken.py", "kind": "file", "reason": "syntax error: invalid syntax (line 1)" }
+    {
+      "file": "broken.py",
+      "kind": "file",
+      "reason": "syntax error: invalid syntax (line 1)",
+      "code": "syntax-error"
+    }
   ]
 }
 ```
@@ -261,6 +278,45 @@ The document only ever grows. Every field released in 1.4.0 keeps its name, its 
 and its position; `imported`, `bareUse` and `dynamicResolution` (1.5.0) were appended
 after them, so a consumer written against the earlier shape reads the same values from
 the same keys.
+
+#### `schemaVersion`: what moves it, and when
+
+`schemaVersion` describes the **document**, not the tool, and it is `MAJOR.MINOR`:
+
+- **MINOR** — the document only grew. A new key, a new member of an open set (another
+  `unanalyzable` `code`), a new optional payload: everything released earlier keeps its
+  name, its value and its position. A consumer written against a lower minor of the same
+  major reads exactly the facts it always did, so the right response to a higher minor is
+  to note it and carry on.
+- **MAJOR** — something released was removed, renamed, moved or changed meaning. A
+  consumer written against an older major cannot read this document correctly and should
+  refuse it rather than guess.
+- Neither moves for a change in **coverage or accuracy** — which files are scanned, which
+  shapes are recognised. That is what the tool's own version is for. `pycheck 1.5.0` says
+  what the tool is; `schemaVersion` says what the document is.
+
+**The two document types version independently**, and `documentType` says which one you
+are holding. The findings document is at `1.0` and has not moved, because its payload has
+not changed; the imports document is at `1.1` (the `unanalyzable` `code` field). They
+share an envelope *identity*, not a payload — one number covering both would have to move
+whenever either payload grew, which would tell every findings consumer that something had
+changed when nothing had, and a reader still could not say what the new number meant
+without checking `documentType` first. A document with no `documentType` is a findings
+document at schema `1.0`.
+
+Read the pair, gate on the major:
+
+```python
+major, _, minor = doc["schemaVersion"].partition(".")
+if doc.get("documentType") != "imports" or major != "1":
+    raise SomeError("not an imports document this build understands")
+if int(minor) > 1:
+    note("newer pycheck facts schema; reading the fields this build knows")
+```
+
+`--imports` shipped in 1.4.0 at schema `1.0` and grew in 1.5.0 without the number moving;
+that is the gap this rule closes, and it is why a consumer of a 1.4.0/1.5.0 document has
+to probe for key presence rather than compare versions.
 
 `summary` counts what the document contains:
 
@@ -356,12 +412,12 @@ that site's `attributes` instead.
 | Field | Meaning |
 | ----- | ------- |
 | `kind` | The callable as the source spells it, from a closed set: `getattr`, `setattr`, `delattr`, `globals`, `locals`, `vars`, `exec`, `eval`, `import_module`, `__import__`. A spelling, not a category invented here. |
-| `handle` | The bound name whose contents are being reached (`yaml`), or `null` when the shape names none. `null` is a fact — "this file evaluates source it never names" — not a missing value. |
+| `handle` | The bound name whose contents are being reached (`yaml`), or `null` when this analysis cannot attribute one. `null` is a fact — "this file evaluates source it never names", "this file resolves a target it computes" — not a missing value. |
 | `attribute` | The dotted remainder when the handle was reached through one (`getattr(yaml.loader, ...)` → `"loader"`), else `null`. Spelled exactly like an `attributes` entry, so the two join without a second grammar. |
 | `line` | 1-based line of the call. |
 
 **Records are per FILE, and `handle` is joined by NAME.** A record is not an import site:
-it has no module, and three of the shapes name no handle at all. The handle it does name
+it has no module, and several of the shapes name no handle at all. The handle it does name
 may have been bound by a different site in the same file — or by more than one — so the
 consumer joins `handle` against each site's `bindings`, rather than the document
 asserting a containment it cannot know. The file is the smallest scope in which the name
@@ -376,6 +432,55 @@ What is reported, and what deliberately is not:
   file never imported implicates no import, and naming it would invite a consumer to match
   it against an unrelated distribution. Neither is a first argument that is not a plain
   dotted name (`getattr(load(), name)`) — what it resolves on is a question about a value.
+- **A first argument written as a STRING is reported for the method spelling**, when it
+  names a module this file imported: `monkeypatch.setattr("yaml.load", stub)` records
+  `{"kind": "setattr", "handle": "yaml", "attribute": null}`. It reaches into `yaml`
+  exactly as the dotted-name form does. **`attribute` is `null` and the rest of the string
+  is not split**, because where the path to the object stops and the resolved symbol
+  starts is the *callee's* convention — pytest's two-argument form puts the symbol last —
+  and splitting on it would publish the resolved symbol under a key that means something
+  else (see the bullet on `getattr`'s literal symbol, below). The BUILTIN spelling is
+  *not* reported: `setattr("yaml.load", stub)` sets an attribute on a `str` and reaches
+  nothing in `yaml`, so a record there would name a handle the line provably does not
+  touch. A string that names no module this file imported
+  (`monkeypatch.setattr("requests.get", stub)`) is not reported either — the same gate as
+  every other shape.
+- **The string may spell the module the way the SOURCE does, and `handle` is still the
+  BOUND name.** `import yaml as y` binds `y`, but `"yaml.load"` is the string pytest
+  actually resolves — it goes through the import system, not through this file's
+  namespace — so both `"yaml.load"` and `"y.load"` record `handle: "y"`. The bound name is
+  what a consumer joins against a site's `bindings`, so reporting the string's own head
+  would leave that join matching nothing, which is narrower than naming no handle at all
+  and silently so. A dotted binding is matched on the whole prefix, not the head:
+  `import yaml.loader as yl` is reached by `"yaml.loader.Loader"` and not by `"yaml.load"`
+  (that names the parent package, whose contents are not what `yl` is). When two names
+  bind one module the first in source order is reported — same module object, same facts
+  through either. A `from yaml import safe_load` is **not** matched this way: it binds a
+  symbol, and patching `"yaml.load"` does not reach the contents of `safe_load`. That last
+  one is a gap, not a finding that the line reaches nothing.
+- **A string target with no dot is reported**, and names the whole module:
+  `monkeypatch.setattr("yaml", stub)` records `{"handle": "yaml", "attribute": null}`,
+  exactly as the dotted-NAME form `getattr(yaml, x)` beside it always has. It is the
+  loudest reading of the line, and refusing it would mean encoding the callee's own
+  argument validation (pytest rejects a dotless target), which this document does nowhere
+  else.
+- **A string target this analysis cannot READ is reported with `handle: null`** —
+  `monkeypatch.setattr(f"yaml.{name}", stub)`, `mp.setattr("ya" + "ml.load", stub)`,
+  `"yaml.%s" % name`, `"yaml.{}".format(name)`. Same answer as a computed
+  `import_module(x)` below, and for the same reason: the shape is present and
+  names nothing this analysis can attribute, which is a fact — reporting it nowhere would
+  let a consumer read an empty `dynamicResolution` as "this file resolves nothing at
+  runtime". The literal half of an f-string is deliberately **not** guessed into a handle;
+  half the name is computed, and a caveat narrowed to a partly-read name is narrower than
+  the whole-file one `null` asks for. Only a first argument the AST shows to BE a string
+  counts — a first argument that is merely an expression (`mp.setattr(obj, "attr",
+  value)`) is far more often an ordinary object being patched, and is still not reported.
+  **The list of readable string shapes is open**: a string bound to a name first
+  (`target = f"yaml.{x}"` then `mp.setattr(target, stub)`) is not a shape the call site
+  shows to be a string, and is reported nowhere.
+- **A string target does not make the binding `referenced` or `bareUse`.** No expression
+  reads the module, so the site's own facts are unmoved; the record is the fact, and it is
+  joined to the site by NAME like every other record.
 - **`globals()[...]` / `locals()[...]` / `vars()[...]`** are reported in their subscripted
   form, with no handle; `vars(yaml)[...]` names one. An unsubscripted `globals()` handed
   somewhere else is a question about a value, and `obj.vars()[...]` is somebody else's
@@ -399,24 +504,40 @@ would make a narrowed view look quieter than the facts warrant.
 
 ### `unanalyzable`
 
-Every path the scan could not read appears in `unanalyzable` with a `kind` and a `reason`,
-and is counted in `summary`. A scan that hits one still succeeds and reports everything
-else.
+Every path the scan could not read appears in `unanalyzable` with a `kind`, a human
+`reason` and a machine-stable `code`, and is counted in `summary`. A scan that hits one
+still succeeds and reports everything else.
 
 ```json
 "unanalyzable": [
-  { "file": "app/broken.py",  "kind": "file",      "reason": "syntax error: invalid syntax (line 12)" },
-  { "file": "app/locked.py",  "kind": "file",      "reason": "unreadable: Permission denied" },
-  { "file": "app/huge.py",    "kind": "file",      "reason": "analysis error: RecursionError" },
-  { "file": "vendor",         "kind": "directory", "reason": "symlinked directory not followed" },
-  { "file": "private",        "kind": "directory", "reason": "unlistable directory: Permission denied" }
+  { "file": "app/broken.py", "kind": "file",      "reason": "syntax error: invalid syntax (line 12)", "code": "syntax-error" },
+  { "file": "app/locked.py", "kind": "file",      "reason": "unreadable: Permission denied",          "code": "unreadable" },
+  { "file": "app/huge.py",   "kind": "file",      "reason": "analysis error: RecursionError",         "code": "analysis-error" },
+  { "file": "vendor",        "kind": "directory", "reason": "symlinked directory not followed",       "code": "symlinked-directory" },
+  { "file": "private",       "kind": "directory", "reason": "unlistable directory: Permission denied","code": "unlistable-directory" }
 ]
 ```
 
-`kind: "file"` reasons say how far the tool got — `unreadable:` (I/O), `syntax error:` /
-`parse error:` (it would not parse), `analysis error:` (it parsed but was too deeply
-nested to walk). `kind: "directory"` means a whole directory was not searched, so the
-files inside it are in neither list.
+**Branch on `code`, read `reason`.** The two answer different questions and only one of
+them is a contract. `reason` is prose for a person and carries the interpreter's own
+message, so its wording can change between releases. `code` is a closed, stable set —
+this is the same bar the findings document's `ruleId` registry sets, and `unanalyzable`
+is exactly the field a consumer's degradation handling is written against.
+
+| `code` | `kind` | What happened |
+| ------ | ------ | ------------- |
+| `unreadable` | `file` | The bytes could not be read (I/O, permissions). |
+| `syntax-error` | `file` | `ast.parse` rejected it as Python — the reason names the line. |
+| `parse-error` | `file` | `ast.parse` failed some other way (null bytes, pathological nesting). |
+| `analysis-error` | `file` | It parsed; extracting the facts failed (e.g. too deeply nested to walk). |
+| `internal-error` | `file` | A defect in pycheck, reported rather than raised — a file is never dropped to hide one. |
+| `symlinked-directory` | `directory` | A symlinked directory the walk did not follow. |
+| `unlistable-directory` | `directory` | A directory the walk could not list. |
+
+`kind: "directory"` means a whole directory was not searched, so the files inside it are
+in neither list. The set of codes only ever grows, and a new one arrives with a
+`schemaVersion` MINOR bump — treat an unrecognised code as "this path was not analyzed",
+which is the fact every entry in this list carries.
 
 This is the part that matters most: absence of evidence is only a negative if the search
 actually ran. A path silently skipped would let a consumer conclude "nothing references
@@ -435,8 +556,14 @@ document stays comparable across machines.
   than a failure, so they are *not* listed in `unanalyzable`.
 - **`--no-recursive`** scans the top level only; nothing below it is reported, because
   nothing below it was asked for.
-- Only `.py` and `.pyw` files are picked up by a directory scan. A file named directly on
-  the command line is read whatever its suffix.
+- **A `--imports` directory scan reads `.py`, `.pyw` and `.pyi`.** A stub's imports are
+  facts like any other module's, and a distribution referenced only from one used to be
+  in no list at all — not in `imports`, not in `unanalyzable`, and in no count, which is
+  silence rather than a negative. `--check` and `--cleanup` still read `.py`/`.pyw`
+  alone, deliberately: cleanup rewrites the files it picks up, and a stub is not a file
+  this tool may edit. A stub beside its implementation means both are listed, each with
+  its own sites — they are two files, and the document reports files.
+- A file named directly on the command line is read whatever its suffix.
 
 ## Validate mode and `.dependably`
 

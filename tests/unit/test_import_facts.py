@@ -22,6 +22,8 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 from checker import (  # noqa: E402
+    FACTS_SUFFIXES,
+    SCHEMA_VERSION,
     SKIP_SYMLINKED_DIR,
     SKIP_UNLISTABLE_DIR,
     _skip_walk_error,
@@ -31,7 +33,16 @@ from checker import (  # noqa: E402
     setup_argument_parser,
 )
 from import_facts import (  # noqa: E402
+    CODE_ANALYSIS_ERROR,
+    CODE_INTERNAL_ERROR,
+    CODE_PARSE_ERROR,
+    CODE_SYMLINKED_DIRECTORY,
+    CODE_SYNTAX_ERROR,
+    CODE_UNLISTABLE_DIRECTORY,
+    CODE_UNREADABLE,
     DOCUMENT_TYPE,
+    FACTS_SCHEMA_VERSION,
+    UNANALYZABLE_CODES,
     analyze_file,
     build_imports_report,
     collect_dynamic_resolution,
@@ -552,6 +563,171 @@ class TestDynamicResolution:
         assert resolutions("import yaml\ngetattr(load(), name)\n") == []
         assert resolutions("import yaml\ngetattr(items[0], name)\n") == []
 
+    def test_a_string_target_names_the_handle_the_file_imported(self):
+        # The other spelling of the caught idiom: the handle is inside a
+        # literal, so the dotted-name reader saw nothing and the call was
+        # reported nowhere at all.
+        source = 'import yaml\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setattr("yaml.load", stub)\n'
+        assert resolutions(source) == [{"kind": "setattr", "handle": "yaml", "attribute": None, "line": 5}]
+
+    def test_a_string_target_reports_no_attribute(self):
+        # Where the path to the object stops and the resolved symbol starts is
+        # the callee's convention, not a Python fact, so the tail is not split:
+        # the handle is the fact, and a narrowed `attribute` would publish the
+        # resolved symbol the document deliberately withholds elsewhere.
+        source = 'import yaml\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setattr("yaml.loader.Loader", stub)\n'
+        assert resolutions(source)[0]["attribute"] is None
+
+    def test_a_string_target_on_a_from_imported_name(self):
+        source = 'from yaml import loader\n\n\ndef test_x(mp):\n    mp.delattr("loader.Loader")\n'
+        assert resolutions(source) == [{"kind": "delattr", "handle": "loader", "attribute": None, "line": 5}]
+
+    def test_a_string_target_the_file_never_imported_is_not_reported(self):
+        # The standing gate, unchanged: a handle no import bound implicates no
+        # import, whichever way the argument is spelled. Neither spelling of the
+        # head -- a bound name, nor a module some site imported -- matches here.
+        source = 'import yaml\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setattr("requests.get", stub)\n'
+        assert resolutions(source) == []
+        assert resolutions('import yaml\n\n\ndef t(mp):\n    mp.setattr("os.path.join", stub)\n') == []
+        assert resolutions('import yaml as y\n\n\ndef t(mp):\n    mp.setattr("requests.get", stub)\n') == []
+
+    def test_the_builtin_spelling_with_a_string_is_not_reported(self):
+        # setattr("yaml.load", stub) sets an attribute on a str and reaches
+        # nothing in yaml; reporting it would invent a fact about the line.
+        assert resolutions('import yaml\nsetattr("yaml.load", stub)\n') == []
+        assert resolutions('import yaml\ngetattr("yaml.load", name)\n') == []
+
+    def test_an_empty_string_target_is_not_reported(self):
+        # There is no head to match, so the gate answers the same way it does
+        # for a name no import bound. (This case and the one above it used to
+        # share a test named for neither of them: it claimed to cover "not a
+        # dotted name" while its second case, "os.path.join", is dotted -- and
+        # was a duplicate of the gate test, so the no-dot behaviour below went
+        # unpinned entirely.)
+        assert resolutions('import yaml\n\n\ndef t(mp):\n    mp.setattr("", stub)\n') == []
+
+    def test_a_string_target_with_no_dot_names_the_whole_module(self):
+        # The degenerate case IS reported, though every doc sentence frames the
+        # feature as a dotted path. It names the module and nothing narrower,
+        # which is the loudest reading of the line, and the dotted-NAME form
+        # beside it (`getattr(yaml, x)`) has always been reported this way.
+        # Refusing it would mean encoding the callee's own argument validation
+        # -- pytest rejects a dotless target -- which this module does nowhere.
+        source = 'import yaml\n\n\ndef t(mp):\n    mp.setattr("yaml", stub)\n'
+        assert resolutions(source) == [{"kind": "setattr", "handle": "yaml", "attribute": None, "line": 5}]
+
+    def test_a_string_target_spelling_the_source_module_resolves_under_the_alias(self):
+        # `import yaml as y` binds `y`, but the string names the module the way
+        # the import system does -- and "yaml.load" is the string pytest really
+        # resolves. Matching the head against bound names alone dropped exactly
+        # the resolvable spelling and kept the unresolvable one, withholding a
+        # record about a distribution the file plainly imported.
+        source = 'import yaml as y\n\n\ndef t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        assert resolutions(source) == [{"kind": "setattr", "handle": "y", "attribute": None, "line": 5}]
+
+    def test_a_string_target_spelling_the_local_alias_still_resolves(self):
+        # Both spellings answer, and both answer with the BOUND name.
+        source = 'import yaml as y\n\n\ndef t(mp):\n    mp.setattr("y.load", stub)\n'
+        assert resolutions(source) == [{"kind": "setattr", "handle": "y", "attribute": None, "line": 5}]
+
+    def test_a_string_target_names_a_bound_name_never_the_strings_head(self):
+        # `handle` is joined by NAME against a site's `bindings`. Reporting the
+        # string's own head ("yaml") would leave that join matching nothing --
+        # narrower than naming no handle at all, and silently so.
+        source = 'import yaml as y\n\n\ndef t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        handle = resolutions(source)[0]["handle"]
+        assert handle in one(source)["bindings"]
+
+    def test_a_dotted_alias_is_matched_on_the_whole_prefix(self):
+        # `import yaml.loader as yl` binds `yaml.loader`, so "yaml.loader.X"
+        # reaches `yl` and "yaml.load" does not: the second names the parent
+        # package, whose contents are not what `yl` is. Reporting `yl` for it
+        # would be a claim about a binding the line does not touch.
+        reached = 'import yaml.loader as yl\n\n\ndef t(mp):\n    mp.setattr("yaml.loader.Loader", stub)\n'
+        assert resolutions(reached) == [{"kind": "setattr", "handle": "yl", "attribute": None, "line": 5}]
+        parent = 'import yaml.loader as yl\n\n\ndef t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        assert resolutions(parent) == []
+
+    def test_a_from_imported_symbol_is_not_a_module_the_string_can_name(self):
+        # A from-import binds a SYMBOL: patching "yaml.load" does not reach the
+        # contents of `safe_load`, so there is no true statement to make about
+        # that binding. A known gap, named in the readme's open list -- not a
+        # finding that the line reaches nothing.
+        source = 'from yaml import safe_load\n\n\ndef t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        assert resolutions(source) == []
+
+    def test_a_module_bound_twice_is_named_by_the_first_binding(self):
+        # Both names are the same module object, so a consumer joining per
+        # handle reaches the same facts through either; source order makes the
+        # choice deterministic rather than dict-order.
+        source = 'import yaml as y\nimport yaml as z\n\n\ndef t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        assert resolutions(source)[0]["handle"] == "y"
+
+    def test_a_dynamic_import_binding_can_be_named_by_a_string(self):
+        source = (
+            'import importlib\nmod = importlib.import_module("yaml")\n\n\n'
+            'def t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        )
+        assert [r["handle"] for r in resolutions(source) if r["kind"] == "setattr"] == ["mod"]
+
+    def test_a_string_target_this_analysis_cannot_read_names_no_handle(self):
+        # The same answer a computed `import_module(x)` gets, for the same
+        # reason: the shape is present and names nothing this analysis can
+        # attribute. Reporting it nowhere would let a consumer read an empty
+        # `dynamicResolution` as "this file resolves nothing at runtime", which
+        # is the hole the literal form was added to close.
+        unreadable = [
+            'def t(mp, name):\n    mp.setattr(f"yaml.{name}", stub)\n',
+            'def t(mp):\n    mp.setattr("ya" + "ml.load", stub)\n',
+            'def t(mp, name):\n    mp.setattr("yaml.%s" % name, stub)\n',
+            'def t(mp, name):\n    mp.setattr("yaml.{}".format(name), stub)\n',
+        ]
+        for body in unreadable:
+            found = resolutions("import yaml\n\n\n" + body)
+            assert found == [{"kind": "setattr", "handle": None, "attribute": None, "line": 5}], body
+
+    def test_the_literal_half_of_an_f_string_is_not_guessed_into_a_handle(self):
+        # Half the name is computed. A caveat narrowed to a partly-read name is
+        # narrower than the whole-file one `null` asks for, and widening from
+        # `null` to a handle later is the safe direction; guessing now is not.
+        source = 'import yaml\n\n\ndef t(mp, name):\n    mp.setattr(f"yaml.{name}", stub)\n'
+        assert resolutions(source)[0]["handle"] is None
+
+    def test_a_first_argument_that_is_not_a_string_is_still_not_reported(self):
+        # `mp.setattr(obj, "attr", value)` is the far commoner shape, and what
+        # it resolves on is a question about a value. Reporting every expression
+        # as an unreadable target would fill the document with records that
+        # implicate no import.
+        assert resolutions('import yaml\n\n\ndef t(mp, obj):\n    mp.setattr(obj, "attr", stub)\n') == []
+        assert resolutions("import yaml\n\n\ndef t(mp):\n    mp.setattr(load(), stub)\n") == []
+
+    def test_a_string_target_built_elsewhere_is_a_known_gap(self):
+        # The list of readable string shapes is OPEN: a string bound to a name
+        # first is not a shape the AST shows to be a string at the call site.
+        source = 'import yaml\n\n\ndef t(mp, name):\n    target = f"yaml.{name}"\n    mp.setattr(target, stub)\n'
+        assert resolutions(source) == []
+
+    def test_the_builtin_spelling_with_an_unreadable_string_is_not_reported(self):
+        # Same reason as the literal builtin form: the argument is an object,
+        # and a str reaches nothing in yaml however it was built.
+        assert resolutions('import yaml\n\n\ndef t(name):\n    getattr(f"yaml.{name}", name)\n') == []
+
+    def test_a_string_target_does_not_make_the_binding_referenced(self):
+        # No Name node reads the module, so `referenced` and `bareUse` are
+        # unmoved: the record is the fact, and it is joined by NAME.
+        source = 'import yaml\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setattr("yaml.load", stub)\n'
+        site = one(source)
+        assert site["referenced"] == [] and site["bareUse"] == []
+        assert resolutions(source)[0]["handle"] == "yaml"
+
+    def test_both_spellings_in_one_file_are_reported_in_source_order(self):
+        source = (
+            "import yaml\n\n\ndef test_x(monkeypatch):\n"
+            '    monkeypatch.setattr("yaml.load", stub)\n'
+            '    monkeypatch.setattr(yaml.loader, "Loader", stub)\n'
+        )
+        assert [(r["line"], r["attribute"]) for r in resolutions(source)] == [(5, None), (6, "loader")]
+
     def test_getattr_with_no_arguments_is_not_reported(self):
         assert resolutions("import yaml\ngetattr()\n") == []
 
@@ -644,8 +820,10 @@ class TestUnanalyzableFiles:
     def test_syntax_error_is_reported_with_a_reason(self, tmp_path):
         bad = tmp_path / "bad.py"
         bad.write_text("def broken(:\n")
-        assert analyze_file(bad)[0] is None
-        assert "syntax error" in analyze_file(bad)[1]
+        facts, failure = analyze_file(bad)
+        assert facts is None
+        assert failure.code == CODE_SYNTAX_ERROR
+        assert "syntax error" in failure.reason
 
     def test_a_directory_scan_survives_an_unparseable_file(self, tmp_path):
         (tmp_path / "good.py").write_text("import yaml\n")
@@ -662,22 +840,24 @@ class TestUnanalyzableFiles:
     def test_null_bytes_are_reported_not_raised(self, tmp_path):
         binary = tmp_path / "binary.py"
         binary.write_bytes(b"import os\x00\n")
-        sites_found, reason = analyze_file(binary)
+        sites_found, failure = analyze_file(binary)
         assert sites_found is None
-        assert reason.startswith("parse error") or reason.startswith("syntax error")
+        assert failure.code in (CODE_PARSE_ERROR, CODE_SYNTAX_ERROR)
+        assert failure.reason.startswith("parse error") or failure.reason.startswith("syntax error")
 
     def test_an_unreadable_file_is_reported_not_raised(self, tmp_path):
-        missing, reason = analyze_file(tmp_path / "gone.py")
+        missing, failure = analyze_file(tmp_path / "gone.py")
         assert missing is None
-        assert reason.startswith("unreadable:")
+        assert failure.code == CODE_UNREADABLE
+        assert failure.reason.startswith("unreadable:")
 
     def test_a_non_utf8_file_still_analyzes(self, tmp_path):
         # latin-1 fallback, same as --check: an encoding quirk is not a reason
         # to drop a file's imports from the report.
         latin1 = tmp_path / "latin1.py"
         latin1.write_bytes("import yaml  # caf\xe9\n".encode("latin-1"))
-        found, reason = analyze_file(latin1)
-        assert reason is None
+        found, failure = analyze_file(latin1)
+        assert failure is None
         assert [s["module"] for s in found["sites"]] == ["yaml"]
         assert found["dynamicResolution"] == []
 
@@ -702,9 +882,9 @@ class TestUnanalyzableFiles:
         good = tmp_path / "x.py"
         good.write_text("import yaml\n")
         with patch("import_facts.collect_file_facts", side_effect=RecursionError()):
-            found, reason = analyze_file(good)
+            found, failure = analyze_file(good)
         assert found is None
-        assert reason == "analysis error: RecursionError"
+        assert failure == (CODE_ANALYSIS_ERROR, "analysis error: RecursionError")
 
     def test_a_parse_failure_that_is_not_a_syntax_error_is_reported(self, tmp_path):
         # ValueError (null bytes on <= 3.11) and MemoryError (a pathological
@@ -714,9 +894,9 @@ class TestUnanalyzableFiles:
         good.write_text("import yaml\n")
         for error in (ValueError("null bytes"), MemoryError()):
             with patch("import_facts.ast.parse", side_effect=error):
-                found, reason = analyze_file(good)
+                found, failure = analyze_file(good)
             assert found is None
-            assert reason == "parse error: %s" % type(error).__name__
+            assert failure == (CODE_PARSE_ERROR, "parse error: %s" % type(error).__name__)
 
 
 class TestUnanalyzableDirectories:
@@ -772,13 +952,13 @@ class TestUnanalyzableDirectories:
         # Deterministic everywhere, including as root: the handler is what
         # os.walk calls, so pin it directly.
         seen = []
-        handler = _skip_walk_error(lambda p, r: seen.append((str(p), r)))
+        handler = _skip_walk_error(lambda path, failure: seen.append((str(path), failure)))
         handler(OSError(13, "Permission denied", "/nope/blocked"))
-        assert seen == [("/nope/blocked", "unlistable directory: Permission denied")]
+        assert seen == [("/nope/blocked", (CODE_UNLISTABLE_DIRECTORY, "unlistable directory: Permission denied"))]
 
     def test_an_error_without_a_filename_is_not_reported_as_a_path(self):
         seen = []
-        _skip_walk_error(lambda p, r: seen.append((str(p), r)))(OSError("no filename"))
+        _skip_walk_error(lambda path, failure: seen.append((str(path), failure)))(OSError("no filename"))
         assert seen == []
 
     def test_hidden_and_vendored_directories_are_excluded_by_policy(self, tmp_path):
@@ -802,7 +982,7 @@ class TestUnanalyzableDirectories:
         (tmp_path / "linked").symlink_to(sub, target_is_directory=True)
 
         skips = []
-        with_callback = discover_python_files(tmp_path, True, lambda p, r: skips.append(p))
+        with_callback = discover_python_files(tmp_path, True, lambda path, failure: skips.append(path))
 
         assert discover_python_files(tmp_path, True) == with_callback
         assert [p.name for p in skips] == ["linked"]
@@ -826,13 +1006,210 @@ class TestUnanalyzableDirectories:
     def test_reason_carries_no_machine_specific_path(self, tmp_path):
         bad = tmp_path / "bad.py"
         bad.write_text("def broken(:\n")
-        assert str(tmp_path) not in analyze_file(bad)[1]
+        assert str(tmp_path) not in analyze_file(bad)[1].reason
 
     def test_an_analyzed_file_with_no_imports_is_still_listed(self, tmp_path):
         (tmp_path / "empty.py").write_text("x = 1\n")
         analyzed, unanalyzable = collect_imports(tmp_path)
         assert len(analyzed) == 1 and analyzed[0]["sites"] == []
         assert unanalyzable == []
+
+
+class TestUnanalyzableCodes:
+    """The stable half of an ``unanalyzable`` entry: a code, not a sentence."""
+
+    def test_the_registry_is_a_closed_set_without_duplicates(self):
+        assert len(set(UNANALYZABLE_CODES)) == len(UNANALYZABLE_CODES)
+        assert CODE_INTERNAL_ERROR in UNANALYZABLE_CODES
+
+    def test_a_syntax_error_carries_the_code_beside_the_prose(self, tmp_path):
+        (tmp_path / "bad.py").write_text("def broken(:\n")
+
+        _, unanalyzable = collect_imports(tmp_path)
+
+        assert unanalyzable[0]["code"] == CODE_SYNTAX_ERROR
+        assert unanalyzable[0]["reason"].startswith("syntax error:")
+
+    def test_an_unreadable_file_carries_its_code(self, tmp_path):
+        # analyze_file's I/O arm, reached through the real document path.
+        (tmp_path / "ok.py").write_text("import yaml\n")
+        with patch("import_facts._read_source", side_effect=OSError(13, "Permission denied")):
+            _, unanalyzable = collect_imports(tmp_path)
+
+        assert unanalyzable[0]["code"] == CODE_UNREADABLE
+
+    def test_an_analysis_failure_carries_its_code(self, tmp_path):
+        (tmp_path / "ok.py").write_text("import yaml\n")
+        with patch("import_facts.collect_file_facts", side_effect=RecursionError()):
+            _, unanalyzable = collect_imports(tmp_path)
+
+        assert unanalyzable[0]["code"] == CODE_ANALYSIS_ERROR
+
+    def test_a_failure_analyze_file_never_promised_is_an_internal_error(self, tmp_path):
+        # The defensive arm: a defect in this module is REPORTED, not raised,
+        # and it is not dressed up as one of the honest failure modes.
+        (tmp_path / "ok.py").write_text("import yaml\n")
+        with patch("import_facts.analyze_file", side_effect=TypeError("boom")):
+            _, unanalyzable = collect_imports(tmp_path)
+
+        assert unanalyzable[0]["code"] == CODE_INTERNAL_ERROR
+        assert unanalyzable[0]["kind"] == "file"
+
+    def test_a_missing_payload_with_no_failure_is_still_reported(self, tmp_path):
+        # analyze_file's contract says a failure accompanies a missing payload;
+        # the fallback is stated rather than asserted, because a file in neither
+        # list is the one outcome this document must never produce.
+        (tmp_path / "ok.py").write_text("import yaml\n")
+        with patch("import_facts.analyze_file", return_value=(None, None)):
+            analyzed, unanalyzable = collect_imports(tmp_path)
+
+        assert analyzed == []
+        assert unanalyzable[0]["code"] == CODE_INTERNAL_ERROR
+
+    def test_a_symlinked_directory_carries_its_code(self, tmp_path):
+        external = tmp_path / "external"
+        external.mkdir()
+        (external / "ext.py").write_text("import django\n")
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "linked").symlink_to(external, target_is_directory=True)
+
+        _, unanalyzable = collect_imports(project)
+
+        assert unanalyzable[0]["code"] == CODE_SYMLINKED_DIRECTORY
+        assert unanalyzable[0]["kind"] == "directory"
+
+    @requires_unprivileged_posix
+    def test_an_unlistable_directory_carries_its_code(self, tmp_path):
+        blocked = tmp_path / "blocked"
+        blocked.mkdir()
+        (blocked / "hidden.py").write_text("import boto3\n")
+        os.chmod(blocked, 0o000)
+        try:
+            _, unanalyzable = collect_imports(tmp_path)
+        finally:
+            os.chmod(blocked, 0o755)
+
+        assert unanalyzable[0]["code"] == CODE_UNLISTABLE_DIRECTORY
+
+    def test_every_emitted_code_is_in_the_registry(self, tmp_path):
+        # A code the registry does not list is a code no consumer can handle.
+        (tmp_path / "bad.py").write_text("def broken(:\n")
+        (tmp_path / "linked").symlink_to(tmp_path / "external", target_is_directory=True)
+        (tmp_path / "external").mkdir()
+
+        _, unanalyzable = collect_imports(tmp_path)
+
+        assert len(unanalyzable) == 2
+        assert all(e["code"] in UNANALYZABLE_CODES for e in unanalyzable)
+
+    def test_the_code_is_appended_after_the_keys_that_shipped_before_it(self, tmp_path):
+        # Additive: an older consumer reads the same keys, in the same order.
+        (tmp_path / "bad.py").write_text("def broken(:\n")
+
+        _, unanalyzable = collect_imports(tmp_path)
+
+        assert list(unanalyzable[0]) == ["file", "kind", "reason", "code"]
+
+
+class TestStubFiles:
+    """``.pyi`` stubs: read by ``--imports``, invisible to the rewriting modes."""
+
+    def test_a_stub_is_scanned_like_any_other_module(self, tmp_path):
+        (tmp_path / "app.py").write_text("import yaml\n")
+        (tmp_path / "stub.pyi").write_text("from cryptography import x509\n")
+
+        analyzed, unanalyzable = collect_imports(tmp_path)
+
+        assert [Path(e["file"]).name for e in analyzed] == ["app.py", "stub.pyi"]
+        assert [site["module"] for site in analyzed[1]["sites"]] == ["cryptography"]
+        assert unanalyzable == []
+
+    def test_the_stub_is_in_a_list_and_in_the_count(self, tmp_path):
+        # The issue's reproduction: app.py + broken.py + stub.pyi reported
+        # "scanned": 2, with the stub in neither list -- silence, not a negative.
+        (tmp_path / "app.py").write_text("import yaml\n")
+        (tmp_path / "broken.py").write_text("def broken(:\n")
+        (tmp_path / "stub.pyi").write_text("import boto3\n")
+
+        analyzed, unanalyzable = collect_imports(tmp_path)
+        doc = build_imports_report(tmp_path, analyzed, unanalyzable, 0)
+
+        assert doc["summary"] == {
+            "scanned": 3,
+            "analyzed": 2,
+            "unanalyzable": 1,
+            "imports": 2,
+            "exitCode": 0,
+        }
+        listed = [Path(e["file"]).name for e in analyzed] + [Path(e["file"]).name for e in unanalyzable]
+        assert sorted(listed) == ["app.py", "broken.py", "stub.pyi"]
+
+    def test_a_stub_that_does_not_parse_is_unanalyzable_not_absent(self, tmp_path):
+        (tmp_path / "app.py").write_text("import yaml\n")
+        (tmp_path / "bad.pyi").write_text("def broken(:\n")
+
+        analyzed, unanalyzable = collect_imports(tmp_path)
+
+        assert [Path(e["file"]).name for e in analyzed] == ["app.py"]
+        assert [Path(e["file"]).name for e in unanalyzable] == ["bad.pyi"]
+        assert unanalyzable[0]["kind"] == "file"
+
+    def test_the_rewriting_modes_do_not_see_stubs(self, tmp_path):
+        # --cleanup edits every file discovery hands it, so the widened suffix
+        # set must stop at --imports. Pinned on the default, which is what
+        # --check/--cleanup call.
+        (tmp_path / "app.py").write_text("import yaml\n")
+        (tmp_path / "stub.pyi").write_text("import boto3\n")
+
+        assert [f.name for f in discover_python_files(tmp_path, True)] == ["app.py"]
+        assert [f.name for f in discover_python_files(tmp_path, True, None, FACTS_SUFFIXES)] == [
+            "app.py",
+            "stub.pyi",
+        ]
+
+    def test_cleanup_over_a_tree_of_stubs_rewrites_none_of_them(self, tmp_path):
+        # The altitude that matters: the failure mode here is DATA LOSS, and the
+        # test above stops at the function that picks files. This one runs the
+        # CLI over a tree and weighs the bytes. A stub's unused import is not
+        # unused in the sense --cleanup means -- a stub exists to re-export --
+        # so rewriting one would delete API, not dead code.
+        #
+        # Two independent guards stand between --cleanup and a stub (the suffix
+        # set discovery is handed, and process_file's own suffix check), so this
+        # only goes red when BOTH are gone -- which is the point of testing the
+        # route rather than either boundary. Verified by removing both: the
+        # stubs come back empty.
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "app.py").write_text("import os\nimport yaml\n\nprint(yaml)\n")
+        stubs = {
+            tmp_path / "pkg" / "app.pyi": "import os\nimport yaml\nfrom typing import Any\n",
+            tmp_path / "pkg" / "deep" / "other.pyi": "import boto3\n",
+        }
+        (tmp_path / "pkg" / "deep").mkdir()
+        for path, text in stubs.items():
+            path.write_text(text)
+        before = {path: path.read_bytes() for path in stubs}
+
+        with patch.object(sys, "argv", ["checker.py", "--cleanup", str(tmp_path)]):
+            main()
+
+        for path, original in before.items():
+            assert path.read_bytes() == original, path
+        # No stub was even opened for writing, so no stub has a backup...
+        assert sorted(p.name for p in tmp_path.rglob("*.backup")) == ["app.py.backup"]
+        # ...and the .py beside them WAS rewritten, so this did not pass by
+        # cleanup quietly doing nothing to the tree.
+        assert (tmp_path / "pkg" / "app.py").read_text() == "import yaml\n\nprint(yaml)\n"
+
+    def test_a_stub_beside_its_implementation_is_a_second_file(self, tmp_path):
+        (tmp_path / "mod.py").write_text("import yaml\n")
+        (tmp_path / "mod.pyi").write_text("import yaml\n")
+
+        analyzed, _ = collect_imports(tmp_path)
+
+        # Two files, two entries: the document reports files, not modules.
+        assert [Path(e["file"]).name for e in analyzed] == ["mod.py", "mod.pyi"]
 
 
 class TestDocument:
@@ -846,7 +1223,7 @@ class TestDocument:
         doc = build_imports_report(tmp_path, analyzed, unanalyzable, 0)
 
         assert doc["tool"] == "Dependably.pycheck"
-        assert doc["schemaVersion"] == "1.0"
+        assert doc["schemaVersion"] == FACTS_SCHEMA_VERSION == "1.1"
         assert doc["documentType"] == DOCUMENT_TYPE == "imports"
         assert isinstance(doc["toolVersion"], str) and doc["toolVersion"]
         assert doc["target"] == str(tmp_path)
@@ -858,6 +1235,27 @@ class TestDocument:
             "imports": 1,
             "exitCode": 0,
         }
+
+    def test_the_facts_document_versions_independently_of_the_findings_one(self, tmp_path):
+        # Two payloads behind one envelope identity: a shared number would have
+        # to move whenever either grew, which tells a findings consumer that
+        # something changed when nothing did.
+        (tmp_path / "a.py").write_text("import yaml\n")
+        analyzed, unanalyzable = collect_imports(tmp_path)
+
+        doc = build_imports_report(tmp_path, analyzed, unanalyzable, 0)
+
+        assert FACTS_SCHEMA_VERSION != SCHEMA_VERSION
+        assert doc["schemaVersion"] == FACTS_SCHEMA_VERSION
+        # ...and the findings document is untouched by this change.
+        assert SCHEMA_VERSION == "1.0"
+
+    def test_the_facts_schema_version_is_a_major_minor_pair(self, tmp_path):
+        major, dot, minor = FACTS_SCHEMA_VERSION.partition(".")
+        assert dot == "." and major.isdigit() and minor.isdigit()
+        # A consumer gates on the major and proceeds on a newer minor; this
+        # build is major 1, so that arm stays reachable rather than theoretical.
+        assert major == "1" and int(minor) >= 1
 
     def test_summary_counts_the_sites_actually_emitted(self, tmp_path):
         (tmp_path / "a.py").write_text("import yaml\nimport os\n")

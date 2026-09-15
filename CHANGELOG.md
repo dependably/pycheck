@@ -6,6 +6,107 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **The release pipeline is now tag-driven.** `publish` (upload to the private
+  registry) and `publish-github` (mirror to GitHub) were gated on a manual job
+  on the default branch, so a published wheel had no immutable ref behind it —
+  a consumer could not pin to anything verifiable, and a reader could not tell
+  which commit produced it. Both are now gated on an annotated `vX.Y.Z` tag
+  instead, verified by a new `validate-release-tag` job: the tag must be
+  annotated (not lightweight), its commit must be the one the pipeline is
+  running on, that commit must be an ancestor of the default branch, and
+  `pyproject.toml`'s version must match the tag — the exact check that would
+  have caught 1.5.0/1.6.0 shipping unreleased and out of sync with the last
+  pushed tag (moonlitlabs/pycheck#29). Manual approval is unchanged.
+
+## [1.6.0] - 2026-09-14
+
+### Added
+
+- **A stable `code` on every `unanalyzable` entry**, beside the existing human `reason`:
+  `unreadable`, `syntax-error`, `parse-error`, `analysis-error`, `internal-error`,
+  `symlinked-directory`, `unlistable-directory` (`import_facts.UNANALYZABLE_CODES`, and a
+  table in the readme). The reason prefixes were conventional and documented but not
+  machine-stable, so a consumer classifying a gap had to string-match prose that carries
+  an interpreter message. `code` is appended after `reason`, and both halves are chosen
+  where the failure happens rather than recovered from the text downstream.
+- **`--imports` reads `.pyi` stubs.** A directory scan picked up `.py`/`.pyw` only, so a
+  stub landed in NO list — not `imports`, not `unanalyzable`, and in no count: a tree of
+  `app.py` + `broken.py` + `stub.pyi` reported `"scanned": 2`. That is silence, and a
+  consumer reading "nothing imports X" off a document that never looked at the file where
+  X is referenced draws exactly the negative this document exists to prevent. Stubs are
+  read through a SEPARATE suffix set (`FACTS_SUFFIXES`), so `--check` and `--cleanup`
+  discover the same files they always did — cleanup rewrites what it picks up, and a stub
+  is not a file this tool may edit. Naming a stub directly on the command line already
+  worked; this makes discovery agree with it.
+- **A dynamic-resolution first argument written as a STRING is reported**, for the method
+  spelling: `monkeypatch.setattr("yaml.load", stub)` now records `{"kind": "setattr",
+  "handle": "yaml", "attribute": null}`, where before it was reported nowhere while
+  `monkeypatch.setattr(yaml.loader, "Loader", stub)` beside it was. `_dotted_handle` needs
+  the argument to bottom out in a name, so the literal form fell through the gate that
+  exists to drop handles the file never imported — and this one names a handle it did.
+  The builtin spelling stays unreported (`setattr("yaml.load", stub)` sets an attribute on
+  a `str`), the string's tail is not split into `attribute`, and a string whose head no
+  import bound is still nothing. No new field: this is coverage, so the tool's version
+  moves and `schemaVersion` does not.
+- **A string dynamic-resolution target now resolves through an alias, and an unreadable
+  one is reported rather than dropped.** Three gaps in the bullet above, all found by
+  adversarial review of it. (1) `import yaml as y` binds `y`, but `"yaml.load"` — the
+  string pytest actually resolves, since it goes through the import system and not through
+  this file's namespace — was matched against bound names only, so the resolvable spelling
+  was silence while `"y.load"` was reported: a record withheld on a file that plainly
+  imported the distribution. A string is now matched against each site's source module
+  path too (`import`/`dynamic` sites, whole dotted prefix), and `handle` is the BOUND name
+  either way, because that is the name a consumer joins against `bindings`. (2) A target
+  the analysis cannot read — `f"yaml.{name}"`, `"ya" + "ml.load"`, `%`, `.format()` — was
+  reported nowhere at all, the opposite of the neighbouring rule for a computed
+  `import_module(x)`; it is now reported with `handle: null`, so an empty
+  `dynamicResolution` keeps meaning "resolves nothing at runtime". The literal half of an
+  f-string is not guessed into a handle, and a first argument that is merely an expression
+  (`mp.setattr(obj, "attr", value)`) is still not reported. (3) A target with no dot
+  (`"yaml"`) was reported already, though every sentence framed the feature as a dotted
+  path and no test pinned it; it stays reported — it names the whole module — and is
+  pinned now. Coverage and accuracy again: no field changed name, value or position, every
+  record a 1.6.0-to-date build emitted is emitted unchanged, and `schemaVersion` stays at
+  `1.1`.
+
+### Documentation
+
+- **`INSTALL.md` and `readme.md` now agree with each other and with `pyproject.toml`.**
+  `INSTALL.md` quoted version `1.2.1` throughout, listed two console scripts where
+  `[project.scripts]` defines three (`pycheck`, plus the `import-checker` /
+  `python-import-checker` aliases), and offered "install from PyPI once published" —
+  while `readme.md` told users to `pip install Dependably.pycheck` with no index at all.
+  This package is published to the private Dependably registry ONLY, so the unqualified
+  line was the wrong one: both now name the private index, and point at `~/.netrc` or
+  `pip.conf` for credentials rather than embedding them in a URL.
+- **The version literals in the docs are checked, not just corrected.** The release bump
+  had left `INSTALL.md` on `1.5.0` — including two `pip install
+  dist/dependably_pycheck-1.5.0-*` commands naming artefacts `python -m build` no longer
+  produces — and the readme's canonical `--imports` sample printed `"toolVersion":
+  "1.5.0"` beside `"schemaVersion": "1.1"`, a pair no build has ever emitted.
+  `tests/unit/test_docs_consistency.py` now asserts that every envelope sample in the
+  readme carries this build's version and the schema constant its own `documentType`
+  selects, and that the INSTALL.md wheel filenames match `pyproject.toml`. `src/__init__.py`
+  was a third copy of the version (still `1.2.4`) and re-exports `checker.__version__`
+  instead.
+
+### Changed
+
+- **The `--imports` document's `schemaVersion` is now `1.1`, and the two document types
+  version independently.** `schemaVersion` describes the DOCUMENT, not the tool: MINOR
+  for a purely additive change (read it, note it, proceed), MAJOR when something released
+  is removed, renamed, moved or changes meaning (refuse rather than guess), and neither
+  for a change in coverage or accuracy — that is what the tool's own semver is for. The
+  rule is stated in `readme.md` beside the document spec. The findings document stays at
+  `1.0` and is untouched: the two share an envelope identity, not a payload, so a single
+  number would have to move whenever either payload grew — telling every findings
+  consumer that something had changed when nothing had. `documentType` already says which
+  document is in hand, so it is the key the version is read beside. 1.4.0 and 1.5.0 each
+  grew this document while the number stayed at `1.0`, which is why the only consumer
+  probes for key presence rather than comparing versions.
+
 ## [1.5.0] - 2026-09-12
 
 ### Added

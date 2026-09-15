@@ -15,9 +15,9 @@ import shutil
 import sys
 import tokenize
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 # Process exit codes, aligned with the Dependably suite convention:
 #   0 clean · 1 findings (block) · 2 usage error / operational-internal error.
@@ -34,6 +34,19 @@ class ImportCheckerError(Exception):
 
 # Identity reported in the shared Dependably finding JSON envelope (schema v1).
 TOOL_NAME = "Dependably.pycheck"
+
+# ``schemaVersion`` of the FINDINGS document, and of that document only. It has
+# not moved since it shipped, because the findings payload has not changed.
+#
+# The sibling facts document (``--imports``) versions INDEPENDENTLY, in
+# ``import_facts.FACTS_SCHEMA_VERSION``. They share an envelope IDENTITY, not a
+# payload: one number covering both would have to move whenever either payload
+# grew, telling every findings consumer that something changed when nothing did
+# -- and a consumer still could not tell what the new number meant without
+# reading ``documentType`` first, which is the field that already partitions
+# them. MAJOR.MINOR, with the rule stated in readme.md beside the document spec:
+# MINOR for a purely additive change, MAJOR for anything a consumer written
+# against the older number could misread.
 SCHEMA_VERSION = "1.0"
 
 # pycheck's internal severities map onto the single shared ladder
@@ -1701,7 +1714,14 @@ class ImportChecker:
             if not file_path.is_file():
                 raise ImportCheckerError(f"Path is not a file: {file_path}")
 
-            # Check if file is a Python file
+            # Check if file is a Python file. Spelled out rather than read from
+            # ``PYTHON_SUFFIXES`` ON PURPOSE: this is the SECOND, independent
+            # guard keeping ``--cleanup`` off a ``.pyi``, and widening the
+            # constant (which ``--imports`` did want widened) must not widen
+            # this too. A stub exists to re-export, so "unused" there does not
+            # mean what it means here, and a rewrite deletes API rather than
+            # dead code. Pinned at CLI altitude by
+            # ``test_cleanup_over_a_tree_of_stubs_rewrites_none_of_them``.
             if file_path.suffix not in [".py", ".pyw"]:
                 self.log_verbose(f"Skipping non-Python file: {file_path}")
                 return
@@ -1854,30 +1874,74 @@ def display_path(path: Path) -> str:
 
 PYTHON_SUFFIXES = (".py", ".pyw")
 
-# Reasons passed to ``discover_python_files``'s ``on_skip``: a directory the
-# walk did not look inside. ``--imports`` turns these into ``unanalyzable``
-# entries; the other modes ignore them, exactly as the old glob did.
+# The suffixes the FACTS scan (``--imports``) reads: the executable ones plus
+# ``.pyi`` stubs. A SEPARATE set on purpose -- ``--cleanup`` rewrites the files
+# it picks up, and a stub is not a file this tool may edit (its imports feed a
+# type checker, and "unused" there means something else entirely). Widening only
+# the read-only mode keeps the rewriter's domain byte-identical while closing the
+# hole where a distribution referenced solely from a stub appeared in NO list:
+# not in ``imports``, not in ``unanalyzable``, and in no count -- silence, which
+# is the one outcome the facts document exists to prevent. A stub parses with
+# ``ast`` like any other module (naming one directly on the command line always
+# did), so this is a discovery change, not a capability one.
+FACTS_SUFFIXES = PYTHON_SUFFIXES + (".pyi",)
+
+
+class UnanalyzablePath(NamedTuple):
+    """Why one path could not be analyzed: a stable ``code`` and a human ``reason``.
+
+    Two fields because they answer two different questions, and only one of them
+    is a contract. ``reason`` is prose for a person -- it carries an interpreter
+    message (``invalid syntax (line 12)``, ``Permission denied``) and is free to
+    change wording. ``code`` is what a consumer BRANCHES on: a closed, stable set
+    (``import_facts.UNANALYZABLE_CODES``), so degradation handling never has to
+    string-match a sentence. The findings document already sets that bar with its
+    rule-id registry; the facts document's ``unanalyzable`` is exactly the field a
+    consumer's degradation handling depends on, so it gets the same treatment.
+    """
+
+    code: str
+    reason: str
+
+
+# Codes and reasons for a directory the walk did not look inside, passed to
+# ``discover_python_files``'s ``on_skip``. ``--imports`` turns these into
+# ``unanalyzable`` entries; the other modes ignore them, exactly as the old glob
+# did. The file-level codes live with the document in ``import_facts``, which
+# owns the whole registry.
 SKIP_SYMLINKED_DIR = "symlinked directory not followed"
 SKIP_UNLISTABLE_DIR = "unlistable directory"
+CODE_SYMLINKED_DIRECTORY = "symlinked-directory"
+CODE_UNLISTABLE_DIRECTORY = "unlistable-directory"
 
 
 def discover_python_files(
     directory_path: Path,
     recursive: bool,
-    on_skip: Optional[Callable[[Path, str], None]] = None,
+    on_skip: Optional[Callable[[Path, UnanalyzablePath], None]] = None,
+    suffixes: Tuple[str, ...] = PYTHON_SUFFIXES,
 ) -> List[Path]:
-    """Return sorted .py/.pyw files under a directory, skipping vendored dirs.
+    """Return sorted Python files under a directory, skipping vendored dirs.
 
     Sorted, so a scan's file order never depends on filesystem iteration order.
-    Module-level so ``--imports`` scans exactly the same set of files, with the
-    same hidden/vendored-directory exclusions, that ``--check`` scans.
+    Module-level so every mode picks files -- and skips the same hidden/vendored
+    directories -- the same way.
+
+    ``on_skip(path, UnanalyzablePath(code, reason))`` reports each directory the
+    walk could not or would not look inside -- structured, so the consumer-facing
+    code travels with the prose instead of being re-derived from it downstream.
+
+    ``suffixes`` is what a mode reads: ``PYTHON_SUFFIXES`` for
+    ``--check``/``--cleanup``, ``FACTS_SUFFIXES`` (which adds ``.pyi``) for the
+    read-only ``--imports``. The parameter exists so the rewriting modes cannot
+    inherit a widened set by accident.
 
     Walks with ``os.walk`` rather than ``Path.glob`` because glob is SILENT
     about what it could not look at: it swallows the ``OSError`` from an
     unreadable directory and never descends a symlinked one, so those files
-    simply vanish from the scan. ``on_skip(path, reason)`` reports each such
-    directory, which is how ``--imports`` can put it in ``unanalyzable``
-    instead of letting a consumer read "no import of X" as evidence. Passing
+    simply vanish from the scan. ``on_skip`` is how ``--imports`` can put such a
+    directory in ``unanalyzable`` instead of letting a consumer read "no import
+    of X" as evidence. Passing
     no callback (``--check`` / ``--cleanup``) keeps the old silent behaviour,
     and the returned file list is identical either way.
 
@@ -1894,7 +1958,7 @@ def discover_python_files(
         # suffix test drops it from every mode with no `unanalyzable` entry --
         # a file vanishing unremarked, which is the one thing this document
         # exists to prevent. `glob("*.py")` matched it before this walk.
-        found.extend(root_path / name for name in filenames if name.endswith(PYTHON_SUFFIXES))
+        found.extend(root_path / name for name in filenames if name.endswith(suffixes))
     return sorted(found)
 
 
@@ -1902,7 +1966,7 @@ def _walkable_dirs(
     root: Path,
     dirnames: List[str],
     recursive: bool,
-    on_skip: Optional[Callable[[Path, str], None]],
+    on_skip: Optional[Callable[[Path, UnanalyzablePath], None]],
 ) -> List[str]:
     """Subdirectories to descend into, reporting the ones deliberately skipped.
 
@@ -1920,19 +1984,23 @@ def _walkable_dirs(
         child = root / name
         if child.is_symlink():
             if on_skip is not None:
-                on_skip(child, SKIP_SYMLINKED_DIR)
+                on_skip(child, UnanalyzablePath(CODE_SYMLINKED_DIRECTORY, SKIP_SYMLINKED_DIR))
             continue
         keep.append(name)
     return keep
 
 
-def _skip_walk_error(on_skip: Optional[Callable[[Path, str], None]]) -> Callable[[OSError], None]:
+def _skip_walk_error(on_skip: Optional[Callable[[Path, UnanalyzablePath], None]]) -> Callable[[OSError], None]:
     """``os.walk`` error handler that reports an unlistable directory."""
 
     def handle(error: OSError) -> None:
         if on_skip is None or not error.filename:
             return
-        on_skip(Path(str(error.filename)), f"{SKIP_UNLISTABLE_DIR}: {error.strerror or type(error).__name__}")
+        detail = error.strerror or type(error).__name__
+        on_skip(
+            Path(str(error.filename)),
+            UnanalyzablePath(CODE_UNLISTABLE_DIRECTORY, f"{SKIP_UNLISTABLE_DIR}: {detail}"),
+        )
 
     return handle
 

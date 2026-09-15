@@ -21,7 +21,7 @@ name to the distribution that ships it (``PyYAML`` -> ``yaml``) needs installed
 metadata and belongs to the consumer, not here.
 
 **``unanalyzable`` is load-bearing.** A file that could not be read or parsed is
-reported with a reason, never silently skipped -- "nothing imports X" is only
+reported with a stable ``code`` and a human ``reason``, never silently skipped -- "nothing imports X" is only
 evidence when the search actually ran over every file. A directory scan that
 hits an unparseable file still succeeds and reports every other file. The same
 goes for whole DIRECTORIES the walk could not list or would not follow: they are
@@ -34,7 +34,7 @@ COMPUTED ``import_module``/``__import__`` all reach a module's contents without
 an import statement naming them, and the AST sees every one of them. Each file
 entry carries them in ``dynamicResolution``, with the HANDLE the shape names
 (``getattr(yaml.loader, x)`` -> ``yaml`` + ``loader``) or an explicit
-``handle: null`` where it names none -- a consumer attributes these per handle,
+``handle: null`` where none can be attributed -- a consumer reads these per handle,
 so a bare "this file does dynamic things" flag would be almost useless, and
 "names nothing" is a different fact from "not present". The list is per FILE and
 joined by NAME: a record is not an import site, and the handle may have been
@@ -58,9 +58,12 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:  # flat layout (src/ on sys.path)
     from checker import (
+        CODE_SYMLINKED_DIRECTORY,
+        CODE_UNLISTABLE_DIRECTORY,
         EXIT_OK,
-        SCHEMA_VERSION,
+        FACTS_SUFFIXES,
         TOOL_NAME,
+        UnanalyzablePath,
         __version__,
         _cast_type_arg,
         _collect_cast_aliases,
@@ -72,9 +75,12 @@ try:  # flat layout (src/ on sys.path)
     )
 except ImportError:  # pragma: no cover - installed wheel layout (src.checker)
     from .checker import (
+        CODE_SYMLINKED_DIRECTORY,
+        CODE_UNLISTABLE_DIRECTORY,
         EXIT_OK,
-        SCHEMA_VERSION,
+        FACTS_SUFFIXES,
         TOOL_NAME,
+        UnanalyzablePath,
         __version__,
         _cast_type_arg,
         _collect_cast_aliases,
@@ -88,6 +94,28 @@ except ImportError:  # pragma: no cover - installed wheel layout (src.checker)
 # Discriminates this document from the shared ``findings`` envelope. A document
 # without the key is the findings document (schema 1.0 predates the split).
 DOCUMENT_TYPE = "imports"
+
+# ``schemaVersion`` of THIS document, versioned independently of the findings
+# document's ``checker.SCHEMA_VERSION`` and read together with ``documentType``.
+#
+# MAJOR.MINOR (readme.md states the rule beside the document spec):
+#   MINOR -- the document only grew. Every key released earlier keeps its name,
+#            its value and its position, so a consumer written against a lower
+#            minor of the same major reads the same facts: note the difference
+#            and proceed.
+#   MAJOR -- something released was removed, renamed, moved or changed meaning.
+#            A consumer written against an older major must refuse the document
+#            rather than guess.
+#
+# 1.1 adds ``code`` to every ``unanalyzable`` entry. It is 1.1 and not 1.0
+# because 1.4.0 and 1.5.0 both grew this document while the number stayed put,
+# which left the only consumer probing for key presence to tell releases apart
+# -- and made the "newer minor, proceed with a note" arm of its own gate
+# structurally unreachable. The tool's semver answers a different question:
+# ``pycheck`` 1.5.0 says what the TOOL is, ``schemaVersion`` says what the
+# DOCUMENT is, and a change to coverage alone (which files are scanned, which
+# shapes are recognised) moves the first and not the second.
+FACTS_SCHEMA_VERSION = "1.1"
 
 # ``kind`` values: the statement shape an import site came from.
 KIND_IMPORT = "import"  # import a.b.c [as x]
@@ -117,6 +145,32 @@ _OrderedResolution = Tuple[Tuple[int, int, str, str, str], Dict[str, Any]]
 # ``kind`` values for an ``unanalyzable`` entry: what the scan could not read.
 KIND_FILE = "file"
 KIND_DIRECTORY = "directory"
+
+# STABLE codes for an ``unanalyzable`` entry -- the value a consumer branches
+# on. The prose ``reason`` beside each one carries the interpreter's own message
+# and is free to be reworded; the code is not. They are a CLOSED set, enumerated
+# in ``UNANALYZABLE_CODES`` and in the readme, exactly as the findings document
+# enumerates its rule ids: degradation handling is the thing most likely to be
+# written against this field, and asking a consumer to string-match
+# ``reason.startswith("syntax error:")`` makes that handling break on a
+# rewording it cannot see coming. The file codes say how far the tool got; the
+# two directory codes come from the walk (``checker``) and are re-exported here
+# so the whole registry reads in one place.
+CODE_UNREADABLE = "unreadable"  # the bytes could not be read (I/O)
+CODE_SYNTAX_ERROR = "syntax-error"  # ast.parse rejected it as Python
+CODE_PARSE_ERROR = "parse-error"  # ast.parse failed some other way
+CODE_ANALYSIS_ERROR = "analysis-error"  # it parsed; extracting the facts failed
+CODE_INTERNAL_ERROR = "internal-error"  # a defect here, reported rather than raised
+
+UNANALYZABLE_CODES = (
+    CODE_UNREADABLE,
+    CODE_SYNTAX_ERROR,
+    CODE_PARSE_ERROR,
+    CODE_ANALYSIS_ERROR,
+    CODE_INTERNAL_ERROR,
+    CODE_SYMLINKED_DIRECTORY,
+    CODE_UNLISTABLE_DIRECTORY,
+)
 
 # A site plus its sort key: (statement line, position within the statement,
 # kind, qualified). The key is interpreter-independent -- see collect_file_facts.
@@ -554,7 +608,125 @@ def _record(
     )
 
 
-def _attribute_resolution(node: ast.Call, called: str, handles: Set[str]) -> Optional["_OrderedResolution"]:
+def _module_bindings(sites: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
+    """``(source module path, bound name)`` for every site that binds a MODULE.
+
+    A string target names the module the way the SOURCE does (``"yaml.load"``),
+    which is not always the way this file does: ``import yaml as y`` binds
+    ``y``, and pytest resolves the string through the import system, not through
+    this file's namespace. Matching the string's head against bound names alone
+    therefore dropped the spelling that actually resolves and kept the one that
+    does not -- ``"y.load"`` was reported, ``"yaml.load"`` was silence, on a file
+    that plainly imported the distribution.
+
+    Only ``import`` and ``dynamic`` sites are listed: their binding IS the
+    module object the string reaches into, so naming it is a true statement
+    about that name. A from-import binds a SYMBOL -- patching ``"yaml.load"``
+    does not reach the contents of ``safe_load`` -- so ``from yaml import
+    safe_load`` beside ``mp.setattr("yaml.load", stub)`` is still reported
+    nowhere. That is a known gap rather than a decision that it reaches
+    nothing; see the readme's open list.
+    """
+    pairs: List[Tuple[str, str]] = []
+    for site in sites:
+        if site["kind"] not in (KIND_IMPORT, KIND_DYNAMIC):
+            continue
+        imported = site.get("imported")
+        if not imported:
+            continue
+        for name in site["bindings"]:
+            if name != "*":
+                pairs.append((imported, name))
+    return pairs
+
+
+def _string_handle(target: str, handles: Set[str], modules: List[Tuple[str, str]]) -> Optional[str]:
+    """The bound name a string TARGET reaches (``"yaml.load"`` -> ``yaml``), else ``None``.
+
+    The other spelling of the same idiom: ``monkeypatch.setattr("yaml.load",
+    stub)`` reaches into ``yaml`` exactly as ``monkeypatch.setattr(yaml.loader,
+    "Loader", stub)`` does, but the handle is inside a literal, so
+    ``_dotted_handle`` -- which needs an ``ast.Name`` to bottom out in -- sees
+    nothing and the call was reported nowhere. It is a hole rather than a
+    boundary: the standing gate is that a handle the file never imported
+    implicates no import, and this string names one the file DID import.
+
+    Two spellings can name it. The head may be a name this file BOUND
+    (``import yaml`` -> ``"yaml.load"``), or the string may spell the module the
+    way the SOURCE does while this file binds it under another name
+    (``import yaml as y`` -> ``"yaml.load"``, which is the string pytest
+    resolves). Both are answered with the BOUND name, never with the string's
+    own head: ``handle`` is joined by NAME against a site's ``bindings``, so a
+    handle no site bound would leave the consumer's join matching nothing --
+    narrower than naming no handle at all, and silently so. The second form
+    matches on the whole dotted PREFIX, not the head, because ``import
+    yaml.loader as yl`` binds ``yaml.loader``: ``"yaml.loader.Loader"`` reaches
+    ``yl`` and ``"yaml.load"`` does not. When several names bind one module the
+    first in source order is reported; they are the same module object, so the
+    facts a consumer reaches through either are the same.
+
+    Only the HEAD of the match is returned, and the rest of the string is
+    deliberately dropped. Where the path to the object stops and the resolved
+    symbol starts is the CALLEE's convention -- pytest's two-argument form puts
+    the symbol last (``"yaml.load"``), the three-argument form does not -- and
+    this module reports Python facts, not pytest's signature. Reporting the tail
+    as ``attribute`` would also publish the resolved symbol under a key that
+    means "the dotted remainder the handle was reached through", which is the
+    narrowing the document refuses for ``getattr(yaml, "load")``. The handle is
+    the fact.
+
+    A target with no dot at all (``"yaml"``) is the degenerate case and is
+    reported: it names the whole module, which is the loudest reading of the
+    line, and the dotted-NAME form beside it (``getattr(yaml, x)``) has always
+    been reported the same way. Refusing it would mean encoding pytest's own
+    argument validation, which this module does not do anywhere else.
+    """
+    head = target.split(".")[0]
+    if head in handles:
+        return head
+    for imported, name in modules:
+        if target == imported or target.startswith(imported + "."):
+            return name
+    return None
+
+
+def _is_string_expression(expr: ast.expr) -> bool:
+    """Whether the AST shows this expression to BE a string, literal or not.
+
+    A closed set of shapes: a literal, an f-string, ``+``/``%`` on one, and
+    ``.format()``/``.join()`` called on one. It exists to separate "a string
+    target whose value this analysis cannot read" from "an object", because the
+    two get opposite treatment -- the first is reported with ``handle: null``,
+    the second is not reported at all (what a value resolves on is a question
+    about the value). ``monkeypatch.setattr(obj, "attr", value)`` is the reason
+    the separation has to be this strict: a first argument that is merely an
+    expression is far more often an ordinary object being patched, and reporting
+    every one of those would fill the document with records that implicate no
+    import.
+
+    The list is open by construction: a string built somewhere else and passed
+    in as a name (``target = f"yaml.{x}"`` then ``mp.setattr(target, stub)``) is
+    not a shape this can see, and is reported nowhere.
+    """
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, str)
+    if isinstance(expr, ast.JoinedStr):
+        return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+        return _is_string_expression(expr.left) or _is_string_expression(expr.right)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+        if expr.func.attr in ("format", "join"):
+            return _is_string_expression(expr.func.value)
+    return False
+
+
+def _attribute_resolution(
+    node: ast.Call,
+    called: str,
+    via_attribute: bool,
+    handles: Set[str],
+    modules: List[Tuple[str, str]],
+) -> Optional["_OrderedResolution"]:
     """``getattr``/``setattr``/``delattr`` on a handle this file imported.
 
     The handle comes from the FIRST ARGUMENT, never from the receiver, so the
@@ -562,22 +734,53 @@ def _attribute_resolution(node: ast.Call, called: str, handles: Set[str]) -> Opt
     caught and ``getattr(self, name)`` / ``getattr(settings, name)`` are not
     reported at all: a handle the file never imported implicates no import, and
     emitting it would invite a consumer to match it against an unrelated one.
+
+    A first argument written as a STRING (``monkeypatch.setattr("yaml.load",
+    stub)``) resolves the same way, but only for the METHOD spelling. The
+    builtin takes an object: ``setattr("yaml.load", stub)`` sets an attribute on
+    a ``str`` and reaches nothing in ``yaml``, so reporting it would put a
+    handle in the document that the line provably does not touch -- a fact this
+    module would have invented. A receiver means the callee decides what the
+    string denotes, and every library that spells it this way (pytest's
+    ``monkeypatch``) reads it as a dotted path to the target.
+
+    A string this analysis cannot READ -- ``mp.setattr(f"yaml.{name}", stub)``,
+    ``mp.setattr("ya" + "ml.load", stub)`` -- is reported with ``handle: null``,
+    the same answer a computed ``import_module(x)`` gets and for the same
+    reason: the shape is present and names nothing this analysis can attribute,
+    which is a fact, and reporting it nowhere would let a consumer read an empty
+    ``dynamicResolution`` as "this file resolves nothing at runtime". Guessing a
+    handle from the literal half of an f-string is the other direction and is
+    not taken: half the name is computed, and a caveat narrowed to a partly-read
+    name is narrower than the whole-file one that ``null`` asks for.
     """
     if not node.args:
         return None
     handle = _dotted_handle(node.args[0])
-    if handle is None or handle[0] not in handles:
+    if handle is not None:
+        if handle[0] not in handles:
+            return None
+        return _record(called, node, handle[0], handle[1] or None)
+    if not via_attribute:
         return None
-    return _record(called, node, handle[0], handle[1] or None)
+    first = node.args[0]
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        named = _string_handle(first.value, handles, modules)
+        return None if named is None else _record(called, node, named)
+    if _is_string_expression(first):
+        return _record(called, node)
+    return None
 
 
-def _call_resolution(node: ast.Call, handles: Set[str]) -> Optional["_OrderedResolution"]:
+def _call_resolution(
+    node: ast.Call, handles: Set[str], modules: List[Tuple[str, str]]
+) -> Optional["_OrderedResolution"]:
     """The dynamic-resolution record for one call, if it is one of the shapes."""
     called, via_attribute = _called_name(node)
     if called is None:
         return None
     if called in _ATTRIBUTE_CALLS:
-        return _attribute_resolution(node, called, handles)
+        return _attribute_resolution(node, called, via_attribute, handles, modules)
     if called in _EVAL_CALLS and not via_attribute:
         # ``exec``/``eval`` run source this analysis never sees; the handles are
         # inside a string, so the record names none.
@@ -615,8 +818,9 @@ def collect_dynamic_resolution(tree: ast.AST, sites: List[Dict[str, Any]]) -> Li
     """Every dynamic-resolution record in one parsed module, in source order.
 
     PER FILE, not per site, for two reasons. A record is not an import site: it
-    has no module, and three of the shapes (``globals()[...]``, ``exec``, a
-    computed ``import_module``) name no handle at all, so attaching them to a
+    has no module, and several of the shapes (``globals()[...]``, ``exec``, a
+    computed ``import_module``, a string target this analysis cannot read) name
+    no handle at all, so attaching them to a
     site would mean either dropping them -- "names nothing" is a fact, and a
     different one from "not present" -- or repeating every one of them on every
     site in the file. And a ``getattr`` names a HANDLE, which may well have been
@@ -628,17 +832,20 @@ def collect_dynamic_resolution(tree: ast.AST, sites: List[Dict[str, Any]]) -> Li
 
     ``handles`` is every name bound by an import in this file, star imports
     excluded (``*`` binds unknowable names, so it can neither confirm nor deny a
-    handle). Records are sorted by position, never by dict iteration, so the
-    document is byte-stable.
+    handle); ``modules`` is the same set seen from the source's side, for a
+    string target that spells a module the way it is published rather than the
+    way this file aliased it (``_module_bindings``). Records are sorted by
+    position, never by dict iteration, so the document is byte-stable.
     """
     handles = {name for site in sites for name in site["bindings"] if name != "*"}
+    modules = _module_bindings(sites)
     ordered: List[_OrderedResolution] = []
     for node in ast.walk(tree):
         found: Optional[_OrderedResolution] = None
         if isinstance(node, ast.Subscript):
             found = _namespace_resolution(node, handles)
         elif isinstance(node, ast.Call):
-            found = _call_resolution(node, handles)
+            found = _call_resolution(node, handles, modules)
         if found is not None:
             ordered.append(found)
     ordered.sort(key=lambda pair: pair[0])
@@ -695,20 +902,23 @@ def _read_source(file_path: Path) -> str:
             return handle.read()
 
 
-def analyze_file(file_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """``(facts, None)`` for an analyzed file, ``(None, reason)`` for an unanalyzable one.
+def analyze_file(file_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[UnanalyzablePath]]:
+    """``(facts, None)`` for an analyzed file, ``(None, failure)`` for an unanalyzable one.
 
     ``facts`` is the file's payload minus its path: its ``sites`` and its
     ``dynamicResolution`` records, both of which the caller copies into the
     document under the file entry.
 
-    Three guarded steps, each with its own reason, because a consumer that sees
-    a file in ``unanalyzable`` should be able to tell how far the tool got:
-    ``unreadable:`` (I/O), ``syntax error:`` / ``parse error:`` (``ast.parse``),
-    and ``analysis error:`` (the fact extraction itself -- a file can parse and
-    still be too deeply nested to walk). The extraction is INSIDE the guard on
-    purpose: raising past this function would break its own contract, and the
-    caller's last-resort handler would have to describe a failure it cannot see.
+    Three guarded steps, each with its OWN code and reason, because a consumer
+    that sees a file in ``unanalyzable`` should be able to tell how far the tool
+    got: ``unreadable`` (I/O), ``syntax-error`` / ``parse-error``
+    (``ast.parse``), and ``analysis-error`` (the fact extraction itself -- a file
+    can parse and still be too deeply nested to walk). The code is the stable
+    half of the pair and the reason is the human half; the code is chosen HERE,
+    where the failure happens, so nothing downstream has to recover it by
+    reading the prose. The extraction is INSIDE the guard on purpose: raising
+    past this function would break its own contract, and the caller's last-resort
+    handler would have to describe a failure it cannot see.
 
     The reason never embeds an absolute path or anything else machine-specific:
     the same tree must produce the same document on any machine.
@@ -717,37 +927,44 @@ def analyze_file(file_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[st
         # latin-1 decodes any byte string, so a read only fails on I/O.
         source = _read_source(file_path)
     except OSError as exc:
-        return None, f"unreadable: {exc.strerror or type(exc).__name__}"
+        return None, UnanalyzablePath(CODE_UNREADABLE, f"unreadable: {exc.strerror or type(exc).__name__}")
     try:
         tree = ast.parse(source, filename=str(file_path))
     except SyntaxError as exc:
         where = f" (line {exc.lineno})" if exc.lineno else ""
-        return None, f"syntax error: {exc.msg}{where}"
+        return None, UnanalyzablePath(CODE_SYNTAX_ERROR, f"syntax error: {exc.msg}{where}")
     except (ValueError, RecursionError, MemoryError) as exc:
         # e.g. a source string containing null bytes, or pathological nesting.
-        return None, f"parse error: {type(exc).__name__}"
+        return None, UnanalyzablePath(CODE_PARSE_ERROR, f"parse error: {type(exc).__name__}")
     try:
         sites = collect_file_facts(tree)
         return {"sites": sites, "dynamicResolution": collect_dynamic_resolution(tree, sites)}, None
     except (RecursionError, MemoryError) as exc:
         # A parseable file can still be too deep to walk (a 600-branch if/elif
         # chain nests 600 AST levels). Never let that become "imports nothing".
-        return None, f"analysis error: {type(exc).__name__}"
+        return None, UnanalyzablePath(CODE_ANALYSIS_ERROR, f"analysis error: {type(exc).__name__}")
 
 
-def _discover(target: Path, recursive: bool, on_skip: Optional[Callable[[Path, str], None]] = None) -> List[Path]:
+def _discover(
+    target: Path, recursive: bool, on_skip: Optional[Callable[[Path, UnanalyzablePath], None]] = None
+) -> List[Path]:
     """Files to scan: an explicitly named file whatever its suffix, else the tree.
 
-    A directory scan picks up ``.py``/``.pyw`` and skips the same hidden and
-    vendored directories ``--check`` skips. A file named on the command line is
-    read as asked -- silently skipping it would leave the consumer unable to
-    tell that nothing was searched. ``on_skip`` receives every directory the
-    walk could not or would not look inside, so the gap reaches the document.
+    A directory scan picks up ``FACTS_SUFFIXES`` -- ``.py``/``.pyw`` plus
+    ``.pyi`` stubs -- and skips the same hidden and vendored directories
+    ``--check`` skips. The stub suffix is READ here and nowhere else: a stub's
+    imports are facts like any other module's (a distribution may be referenced
+    only from one), while ``--cleanup``'s rewriter must never see the file, so
+    the widened set stops at this mode. A file named on the command line is read
+    as asked whatever its suffix -- silently skipping it would leave the
+    consumer unable to tell that nothing was searched. ``on_skip`` receives
+    every directory the walk could not or would not look inside, so the gap
+    reaches the document.
     """
     resolved = target.resolve()
     if resolved.is_dir():
         # Annotated: the flat/wheel import shim above is untyped to mypy.
-        found: List[Path] = discover_python_files(resolved, recursive, on_skip)
+        found: List[Path] = discover_python_files(resolved, recursive, on_skip, FACTS_SUFFIXES)
         return found
     return [resolved]
 
@@ -765,24 +982,40 @@ def collect_imports(target: Path, recursive: bool = True) -> Tuple[List[Dict[str
     would vanish from both lists -- the consumer would see no import of what
     they contain and could read that as a negative, which is the one conclusion
     this document exists to prevent.
+
+    Every entry carries a stable ``code`` from ``UNANALYZABLE_CODES`` beside its
+    prose ``reason``; both come from where the failure happened, never from
+    re-reading the prose here.
     """
     analyzed: List[Dict[str, Any]] = []
     unanalyzable: List[Dict[str, str]] = []
 
-    def skipped(path: Path, reason: str) -> None:
-        unanalyzable.append({"file": display_path(path), "kind": KIND_DIRECTORY, "reason": reason})
+    def entry(path: Path, kind: str, failure: UnanalyzablePath) -> Dict[str, str]:
+        # ``code`` is appended after ``reason``: every key released earlier keeps
+        # its name, value and position, so an older consumer reads the same
+        # document it always did.
+        return {
+            "file": display_path(path),
+            "kind": kind,
+            "reason": failure.reason,
+            "code": failure.code,
+        }
+
+    def skipped(path: Path, failure: UnanalyzablePath) -> None:
+        unanalyzable.append(entry(path, KIND_DIRECTORY, failure))
 
     for file_path in _discover(target, recursive, skipped):
         try:
-            facts, reason = analyze_file(file_path)
+            facts, failure = analyze_file(file_path)
         except Exception as exc:  # pragma: no cover - defensive: report, never abort
-            facts, reason = None, f"error: {type(exc).__name__}"
+            facts = None
+            failure = UnanalyzablePath(CODE_INTERNAL_ERROR, f"error: {type(exc).__name__}")
         if facts is None:
-            # A reason always accompanies a missing payload (analyze_file's
+            # A failure always accompanies a missing payload (analyze_file's
             # contract). The fallback is stated rather than asserted: a file in
             # neither list is the one outcome this document must never produce.
-            fallback = reason or "analysis error: no facts returned"
-            unanalyzable.append({"file": display_path(file_path), "kind": KIND_FILE, "reason": fallback})
+            fallback = failure or UnanalyzablePath(CODE_INTERNAL_ERROR, "error: no facts returned")
+            unanalyzable.append(entry(file_path, KIND_FILE, fallback))
         else:
             analyzed.append({"file": display_path(file_path), **facts})
     # Skipped directories arrive in walk order; sort so the document does not
@@ -824,7 +1057,9 @@ def build_imports_report(
 
     The identity fields match the findings envelope exactly (``tool`` /
     ``toolVersion`` / ``schemaVersion`` / ``target`` / ``summary``) so one
-    consumer parses both; ``documentType`` says which payload follows.
+    consumer parses both; ``documentType`` says which payload follows, and
+    ``schemaVersion`` is THIS document's (``FACTS_SCHEMA_VERSION``) -- the two
+    document types version independently, so the pair is read together.
     ``summary.imports`` counts the sites actually emitted (so it always matches
     the document, filtered or not -- ``--modules`` lowers it while leaving
     ``scanned``/``analyzed`` alone) and ``summary.unanalyzable`` counts the
@@ -837,7 +1072,7 @@ def build_imports_report(
     return {
         "tool": TOOL_NAME,
         "toolVersion": __version__,
-        "schemaVersion": SCHEMA_VERSION,
+        "schemaVersion": FACTS_SCHEMA_VERSION,
         "documentType": DOCUMENT_TYPE,
         "target": str(target),
         "summary": {

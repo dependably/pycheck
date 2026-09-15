@@ -106,13 +106,44 @@ python src/checker.py --validate .
   no `documentType` means "findings document" (schema `1.0` predates the split).
   Sibling tools growing their own facts documents should follow this shape
   rather than inventing a second envelope.
+- **The two documents version INDEPENDENTLY, and `schemaVersion` describes the
+  DOCUMENT, not the tool.** `checker.SCHEMA_VERSION` is the findings document's
+  (still `1.0`, because that payload has not changed);
+  `import_facts.FACTS_SCHEMA_VERSION` is the facts document's (`1.1`, for the
+  `unanalyzable` `code` field). They share an envelope identity, not a payload,
+  so one number would have to move whenever either payload grew — telling every
+  findings consumer something changed when nothing did, and still unreadable
+  without `documentType`. MINOR = purely additive (read it, note it, proceed);
+  MAJOR = something released was removed, renamed, moved or changed meaning
+  (refuse rather than guess); NEITHER moves for coverage or accuracy alone —
+  that is the tool's own semver. 1.4.0 and 1.5.0 both grew this document while
+  the number stayed at `1.0`, which is exactly why sbom-reach's
+  "newer minor ⇒ note and proceed" arm was structurally unreachable and it had
+  to probe for key presence instead. The rule is stated in `readme.md` beside
+  the document spec; bump the minor in the same commit as the field.
+- **`--imports` reads `.pyi` stubs; the rewriting modes do not.** `FACTS_SUFFIXES`
+  (`checker.py`) is `PYTHON_SUFFIXES` plus `.pyi`, passed to
+  `discover_python_files` only from `import_facts._discover`. A stub's imports are
+  facts like any other module's, and leaving them out put a file in NEITHER list and
+  in no count -- silence, the one outcome this document must not produce. The set is
+  separate rather than widened because `--cleanup` edits every file discovery hands
+  it, and "unused" in a stub means something else entirely. A stub beside its
+  implementation is simply a second file entry: the document reports files.
 - **`unanalyzable` is load-bearing, not an afterthought.** A path that could not
-  be read or parsed lands there with a `kind` and a reason and is counted in
-  `summary`; the scan survives it and reports the rest. Absence of evidence is
+  be read or parsed lands there with a `kind`, a human `reason` and a stable
+  `code`, and is counted in `summary`; the scan survives it and reports the rest. Absence of evidence is
   only a negative if the search ran — a silently skipped path would let the
   consumer claim "nothing references this" about code nobody read. Reasons carry
   no machine-specific path (a `SyntaxError`'s `msg` + `lineno`, never
-  `str(exc)`). `analyze_file` guards all three steps (read / parse / extract) so
+  `str(exc)`). **`code` is the half a consumer branches on and `reason` is the
+  half a person reads**: the prose carries an interpreter message and may be
+  reworded, so the closed `UNANALYZABLE_CODES` set exists to keep degradation
+  handling off `reason.startswith(...)` — the findings document's `ruleId`
+  registry is the bar. Both halves are chosen where the failure happens
+  (`UnanalyzablePath`, returned by `analyze_file` and passed through
+  `discover_python_files`'s `on_skip`), never re-derived from the prose
+  downstream; `code` is APPENDED after `reason`, so an older consumer reads an
+  unchanged entry. `analyze_file` guards all three steps (read / parse / extract) so
   it can never raise past its own contract: a file that parses but is too deeply
   nested to walk is `analysis error: RecursionError`, never "analyzed, imports
   nothing". Those arms are pinned by patched tests rather than by whichever
@@ -192,7 +223,44 @@ python src/checker.py --validate .
   (`monkeypatch.setattr(yaml.loader, ...)`) is caught and the receiver is
   irrelevant; a handle the file never imported (`getattr(self, n)`,
   `getattr(settings, n)`) is not reported at all, or a consumer matching per
-  handle would implicate an unrelated distribution. `exec`/`eval`/`globals` and
+  handle would implicate an unrelated distribution. **A first argument written
+  as a STRING resolves too, for the METHOD spelling only**
+  (`monkeypatch.setattr("yaml.load", stub)` -> `handle: "yaml"`): it names a
+  handle the file DID import, so its silence was a hole in the gate rather than
+  the gate working. The builtin spelling is NOT reported — `setattr("yaml.load",
+  x)` sets an attribute on a `str` and reaches nothing in `yaml`, so a record
+  would invent a fact about the line — and the string's tail is NOT split into
+  `attribute`: where the object path stops and the resolved symbol starts is the
+  callee's convention (pytest's two-argument form puts the symbol last), not a
+  Python fact, and publishing the tail would smuggle in the resolved symbol the
+  next sentence refuses. A string target moves no site's `referenced`/`bareUse`:
+  nothing reads the module. **The string names the module the way the SOURCE
+  does at least as often as the way this file does, and `handle` is the BOUND
+  name either way** (`_module_bindings`): `import yaml as y` binds `y` while
+  `"yaml.load"` is the string pytest actually resolves, and matching the head
+  against bound names alone reported `"y.load"` — which resolves nowhere — and
+  said nothing about `"yaml.load"`, withholding a record on a file that plainly
+  imported the distribution (invariant 1's direction, caught by adversarial
+  review). Reporting the string's own head instead would be worse than silence:
+  `handle` is joined by NAME against a site's `bindings`, so a handle no site
+  bound narrows the consumer's join to nothing. A dotted binding matches on the
+  whole PREFIX (`import yaml.loader as yl` is reached by `"yaml.loader.X"`, not
+  by `"yaml.load"`), only `import`/`dynamic` sites are eligible (a from-import
+  binds a SYMBOL, and patching `yaml.load` does not reach `safe_load` — a named
+  gap, not a claim that the line reaches nothing), and a module bound twice is
+  named by the first binding in source order. **A string with no dot IS
+  reported** (`mp.setattr("yaml", stub)` -> `handle: "yaml"`): it names the whole
+  module, the loudest reading, and refusing it would mean encoding pytest's own
+  argument validation. **A string this analysis cannot READ — an f-string, a
+  concatenation, `%`, `.format()`/`.join()` — is reported with `handle: null`**,
+  the same answer a computed `import_module(x)` gets: the shape is present and
+  names nothing attributable, and silence would let a consumer read an empty
+  `dynamicResolution` as "resolves nothing at runtime". The literal half of an
+  f-string is NOT guessed into a handle (half the name is computed, and
+  narrowing a caveat is the one-way dangerous direction); only a first argument
+  the AST shows to BE a string counts, because `mp.setattr(obj, "attr", v)` is
+  far commoner and implicates no import. That shape list is OPEN — a string
+  bound to a name first is reported nowhere. `exec`/`eval`/`globals` and
   friends match only the bare-name call (`df.eval(...)` is somebody else's
   method), and records sort by (line, column) so the list never rides AST-walk
   order. The literal symbol of `getattr(yaml, "load")` is deliberately NOT
