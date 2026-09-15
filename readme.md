@@ -184,7 +184,9 @@ document type**: the same envelope identity every Dependably tool shares (`tool`
 `imports`, and an explicit `documentType` discriminator so a consumer never has to guess
 the payload from whichever key happens to be present. A document with no `documentType`
 is a findings document (schema `1.0` predates the split, and the findings envelope is
-unchanged).
+unchanged). The identity keys are shared; their VALUES are not — `schemaVersion` is the
+version of the document in hand, and the two types
+[version independently](#schemaversion-what-moves-it-and-when).
 
 ### The document
 
