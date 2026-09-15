@@ -422,6 +422,21 @@ What is reported, and what deliberately is not:
   file never imported implicates no import, and naming it would invite a consumer to match
   it against an unrelated distribution. Neither is a first argument that is not a plain
   dotted name (`getattr(load(), name)`) — what it resolves on is a question about a value.
+- **A first argument written as a STRING is reported for the method spelling**, when its
+  head is a name this file imported: `monkeypatch.setattr("yaml.load", stub)` records
+  `{"kind": "setattr", "handle": "yaml", "attribute": null}`. It reaches into `yaml`
+  exactly as the dotted-name form does. **`attribute` is `null` and the rest of the string
+  is not split**, because where the path to the object stops and the resolved symbol
+  starts is the *callee's* convention — pytest's two-argument form puts the symbol last —
+  and splitting on it would publish the resolved symbol under a key that means something
+  else (see the next bullet but one). The BUILTIN spelling is *not* reported:
+  `setattr("yaml.load", stub)` sets an attribute on a `str` and reaches nothing in `yaml`,
+  so a record there would name a handle the line provably does not touch. A string whose
+  head this file never imported (`monkeypatch.setattr("requests.get", stub)`) is not
+  reported either — the same gate as every other shape.
+- **A string target does not make the binding `referenced` or `bareUse`.** No expression
+  reads the module, so the site's own facts are unmoved; the record is the fact, and it is
+  joined to the site by NAME like every other record.
 - **`globals()[...]` / `locals()[...]` / `vars()[...]`** are reported in their subscripted
   form, with no handle; `vars(yaml)[...]` names one. An unsubscripted `globals()` handed
   somewhere else is a question about a value, and `obj.vars()[...]` is somebody else's

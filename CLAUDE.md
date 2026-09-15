@@ -223,7 +223,18 @@ python src/checker.py --validate .
   (`monkeypatch.setattr(yaml.loader, ...)`) is caught and the receiver is
   irrelevant; a handle the file never imported (`getattr(self, n)`,
   `getattr(settings, n)`) is not reported at all, or a consumer matching per
-  handle would implicate an unrelated distribution. `exec`/`eval`/`globals` and
+  handle would implicate an unrelated distribution. **A first argument written
+  as a STRING resolves too, for the METHOD spelling only**
+  (`monkeypatch.setattr("yaml.load", stub)` -> `handle: "yaml"`): it names a
+  handle the file DID import, so its silence was a hole in the gate rather than
+  the gate working. The builtin spelling is NOT reported — `setattr("yaml.load",
+  x)` sets an attribute on a `str` and reaches nothing in `yaml`, so a record
+  would invent a fact about the line — and the string's tail is NOT split into
+  `attribute`: where the object path stops and the resolved symbol starts is the
+  callee's convention (pytest's two-argument form puts the symbol last), not a
+  Python fact, and publishing the tail would smuggle in the resolved symbol the
+  next sentence refuses. A string target moves no site's `referenced`/`bareUse`:
+  nothing reads the module. `exec`/`eval`/`globals` and
   friends match only the bare-name call (`df.eval(...)` is somebody else's
   method), and records sort by (line, column) so the list never rides AST-walk
   order. The literal symbol of `getattr(yaml, "load")` is deliberately NOT

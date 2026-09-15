@@ -563,6 +563,57 @@ class TestDynamicResolution:
         assert resolutions("import yaml\ngetattr(load(), name)\n") == []
         assert resolutions("import yaml\ngetattr(items[0], name)\n") == []
 
+    def test_a_string_target_names_the_handle_the_file_imported(self):
+        # The other spelling of the caught idiom: the handle is inside a
+        # literal, so the dotted-name reader saw nothing and the call was
+        # reported nowhere at all.
+        source = 'import yaml\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setattr("yaml.load", stub)\n'
+        assert resolutions(source) == [{"kind": "setattr", "handle": "yaml", "attribute": None, "line": 5}]
+
+    def test_a_string_target_reports_no_attribute(self):
+        # Where the path to the object stops and the resolved symbol starts is
+        # the callee's convention, not a Python fact, so the tail is not split:
+        # the handle is the fact, and a narrowed `attribute` would publish the
+        # resolved symbol the document deliberately withholds elsewhere.
+        source = 'import yaml\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setattr("yaml.loader.Loader", stub)\n'
+        assert resolutions(source)[0]["attribute"] is None
+
+    def test_a_string_target_on_a_from_imported_name(self):
+        source = 'from yaml import loader\n\n\ndef test_x(mp):\n    mp.delattr("loader.Loader")\n'
+        assert resolutions(source) == [{"kind": "delattr", "handle": "loader", "attribute": None, "line": 5}]
+
+    def test_a_string_target_the_file_never_imported_is_not_reported(self):
+        # The standing gate, unchanged: a handle no import bound implicates no
+        # import, whichever way the argument is spelled.
+        source = 'import yaml\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setattr("requests.get", stub)\n'
+        assert resolutions(source) == []
+
+    def test_the_builtin_spelling_with_a_string_is_not_reported(self):
+        # setattr("yaml.load", stub) sets an attribute on a str and reaches
+        # nothing in yaml; reporting it would invent a fact about the line.
+        assert resolutions('import yaml\nsetattr("yaml.load", stub)\n') == []
+        assert resolutions('import yaml\ngetattr("yaml.load", name)\n') == []
+
+    def test_a_string_target_that_is_not_a_dotted_name_is_not_reported(self):
+        assert resolutions('import yaml\n\n\ndef t(mp):\n    mp.setattr("", stub)\n') == []
+        assert resolutions('import yaml\n\n\ndef t(mp):\n    mp.setattr("os.path.join", stub)\n') == []
+
+    def test_a_string_target_does_not_make_the_binding_referenced(self):
+        # No Name node reads the module, so `referenced` and `bareUse` are
+        # unmoved: the record is the fact, and it is joined by NAME.
+        source = 'import yaml\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setattr("yaml.load", stub)\n'
+        site = one(source)
+        assert site["referenced"] == [] and site["bareUse"] == []
+        assert resolutions(source)[0]["handle"] == "yaml"
+
+    def test_both_spellings_in_one_file_are_reported_in_source_order(self):
+        source = (
+            "import yaml\n\n\ndef test_x(monkeypatch):\n"
+            '    monkeypatch.setattr("yaml.load", stub)\n'
+            '    monkeypatch.setattr(yaml.loader, "Loader", stub)\n'
+        )
+        assert [(r["line"], r["attribute"]) for r in resolutions(source)] == [(5, None), (6, "loader")]
+
     def test_getattr_with_no_arguments_is_not_reported(self):
         assert resolutions("import yaml\ngetattr()\n") == []
 

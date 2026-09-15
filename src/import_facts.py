@@ -608,7 +608,35 @@ def _record(
     )
 
 
-def _attribute_resolution(node: ast.Call, called: str, handles: Set[str]) -> Optional["_OrderedResolution"]:
+def _string_handle(expr: ast.expr, handles: Set[str]) -> Optional[str]:
+    """The bound name a string TARGET names (``"yaml.load"`` -> ``yaml``), else ``None``.
+
+    The other spelling of the same idiom: ``monkeypatch.setattr("yaml.load",
+    stub)`` reaches into ``yaml`` exactly as ``monkeypatch.setattr(yaml.loader,
+    "Loader", stub)`` does, but the handle is inside a literal, so
+    ``_dotted_handle`` -- which needs an ``ast.Name`` to bottom out in -- sees
+    nothing and the call was reported nowhere. It is a hole rather than a
+    boundary: the standing gate is that a handle the file never imported
+    implicates no import, and this string names one the file DID import.
+
+    Only the HEAD is returned, and the rest of the string is deliberately
+    dropped. Where the path to the object stops and the resolved symbol starts
+    is the CALLEE's convention -- pytest's two-argument form puts the symbol
+    last (``"yaml.load"``), the three-argument form does not -- and this module
+    reports Python facts, not pytest's signature. Reporting the tail as
+    ``attribute`` would also publish the resolved symbol under a key that means
+    "the dotted remainder the handle was reached through", which is the narrowing
+    the document refuses for ``getattr(yaml, "load")``. The handle is the fact.
+    """
+    if not isinstance(expr, ast.Constant) or not isinstance(expr.value, str):
+        return None
+    head = expr.value.split(".")[0]
+    return head if head in handles else None
+
+
+def _attribute_resolution(
+    node: ast.Call, called: str, via_attribute: bool, handles: Set[str]
+) -> Optional["_OrderedResolution"]:
     """``getattr``/``setattr``/``delattr`` on a handle this file imported.
 
     The handle comes from the FIRST ARGUMENT, never from the receiver, so the
@@ -616,13 +644,29 @@ def _attribute_resolution(node: ast.Call, called: str, handles: Set[str]) -> Opt
     caught and ``getattr(self, name)`` / ``getattr(settings, name)`` are not
     reported at all: a handle the file never imported implicates no import, and
     emitting it would invite a consumer to match it against an unrelated one.
+
+    A first argument written as a STRING (``monkeypatch.setattr("yaml.load",
+    stub)``) resolves the same way, but only for the METHOD spelling. The
+    builtin takes an object: ``setattr("yaml.load", stub)`` sets an attribute on
+    a ``str`` and reaches nothing in ``yaml``, so reporting it would put a
+    handle in the document that the line provably does not touch -- a fact this
+    module would have invented. A receiver means the callee decides what the
+    string denotes, and every library that spells it this way (pytest's
+    ``monkeypatch``) reads it as a dotted path to the target.
     """
     if not node.args:
         return None
     handle = _dotted_handle(node.args[0])
-    if handle is None or handle[0] not in handles:
+    if handle is not None:
+        if handle[0] not in handles:
+            return None
+        return _record(called, node, handle[0], handle[1] or None)
+    if not via_attribute:
         return None
-    return _record(called, node, handle[0], handle[1] or None)
+    named = _string_handle(node.args[0], handles)
+    if named is None:
+        return None
+    return _record(called, node, named)
 
 
 def _call_resolution(node: ast.Call, handles: Set[str]) -> Optional["_OrderedResolution"]:
@@ -631,7 +675,7 @@ def _call_resolution(node: ast.Call, handles: Set[str]) -> Optional["_OrderedRes
     if called is None:
         return None
     if called in _ATTRIBUTE_CALLS:
-        return _attribute_resolution(node, called, handles)
+        return _attribute_resolution(node, called, via_attribute, handles)
     if called in _EVAL_CALLS and not via_attribute:
         # ``exec``/``eval`` run source this analysis never sees; the handles are
         # inside a string, so the record names none.

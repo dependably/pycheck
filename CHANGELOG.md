@@ -17,6 +17,16 @@ All notable changes to `pycheck` are documented here. The format is based on
   discover the same files they always did — cleanup rewrites what it picks up, and a stub
   is not a file this tool may edit. Naming a stub directly on the command line already
   worked; this makes discovery agree with it.
+- **A dynamic-resolution first argument written as a STRING is reported**, for the method
+  spelling: `monkeypatch.setattr("yaml.load", stub)` now records `{"kind": "setattr",
+  "handle": "yaml", "attribute": null}`, where before it was reported nowhere while
+  `monkeypatch.setattr(yaml.loader, "Loader", stub)` beside it was. `_dotted_handle` needs
+  the argument to bottom out in a name, so the literal form fell through the gate that
+  exists to drop handles the file never imported — and this one names a handle it did.
+  The builtin spelling stays unreported (`setattr("yaml.load", stub)` sets an attribute on
+  a `str`), the string's tail is not split into `attribute`, and a string whose head no
+  import bound is still nothing. No new field: this is coverage, so the tool's version
+  moves and `schemaVersion` does not.
 - **A stable `code` on every `unanalyzable` entry**, beside the existing human `reason`:
   `unreadable`, `syntax-error`, `parse-error`, `analysis-error`, `internal-error`,
   `symlinked-directory`, `unlistable-directory` (`import_facts.UNANALYZABLE_CODES`, and a
