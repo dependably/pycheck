@@ -36,6 +36,26 @@ All notable changes to `pycheck` are documented here. The format is based on
   a `str`), the string's tail is not split into `attribute`, and a string whose head no
   import bound is still nothing. No new field: this is coverage, so the tool's version
   moves and `schemaVersion` does not.
+- **A string dynamic-resolution target now resolves through an alias, and an unreadable
+  one is reported rather than dropped.** Three gaps in the bullet above, all found by
+  adversarial review of it. (1) `import yaml as y` binds `y`, but `"yaml.load"` — the
+  string pytest actually resolves, since it goes through the import system and not through
+  this file's namespace — was matched against bound names only, so the resolvable spelling
+  was silence while `"y.load"` was reported: a record withheld on a file that plainly
+  imported the distribution. A string is now matched against each site's source module
+  path too (`import`/`dynamic` sites, whole dotted prefix), and `handle` is the BOUND name
+  either way, because that is the name a consumer joins against `bindings`. (2) A target
+  the analysis cannot read — `f"yaml.{name}"`, `"ya" + "ml.load"`, `%`, `.format()` — was
+  reported nowhere at all, the opposite of the neighbouring rule for a computed
+  `import_module(x)`; it is now reported with `handle: null`, so an empty
+  `dynamicResolution` keeps meaning "resolves nothing at runtime". The literal half of an
+  f-string is not guessed into a handle, and a first argument that is merely an expression
+  (`mp.setattr(obj, "attr", value)`) is still not reported. (3) A target with no dot
+  (`"yaml"`) was reported already, though every sentence framed the feature as a dotted
+  path and no test pinned it; it stays reported — it names the whole module — and is
+  pinned now. Coverage and accuracy again: no field changed name, value or position, every
+  record a 1.6.0-to-date build emitted is emitted unchanged, and `schemaVersion` stays at
+  `1.1`.
 
 ### Documentation
 

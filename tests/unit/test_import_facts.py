@@ -584,9 +584,12 @@ class TestDynamicResolution:
 
     def test_a_string_target_the_file_never_imported_is_not_reported(self):
         # The standing gate, unchanged: a handle no import bound implicates no
-        # import, whichever way the argument is spelled.
+        # import, whichever way the argument is spelled. Neither spelling of the
+        # head -- a bound name, nor a module some site imported -- matches here.
         source = 'import yaml\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setattr("requests.get", stub)\n'
         assert resolutions(source) == []
+        assert resolutions('import yaml\n\n\ndef t(mp):\n    mp.setattr("os.path.join", stub)\n') == []
+        assert resolutions('import yaml as y\n\n\ndef t(mp):\n    mp.setattr("requests.get", stub)\n') == []
 
     def test_the_builtin_spelling_with_a_string_is_not_reported(self):
         # setattr("yaml.load", stub) sets an attribute on a str and reaches
@@ -594,9 +597,120 @@ class TestDynamicResolution:
         assert resolutions('import yaml\nsetattr("yaml.load", stub)\n') == []
         assert resolutions('import yaml\ngetattr("yaml.load", name)\n') == []
 
-    def test_a_string_target_that_is_not_a_dotted_name_is_not_reported(self):
+    def test_an_empty_string_target_is_not_reported(self):
+        # There is no head to match, so the gate answers the same way it does
+        # for a name no import bound. (This case and the one above it used to
+        # share a test named for neither of them: it claimed to cover "not a
+        # dotted name" while its second case, "os.path.join", is dotted -- and
+        # was a duplicate of the gate test, so the no-dot behaviour below went
+        # unpinned entirely.)
         assert resolutions('import yaml\n\n\ndef t(mp):\n    mp.setattr("", stub)\n') == []
-        assert resolutions('import yaml\n\n\ndef t(mp):\n    mp.setattr("os.path.join", stub)\n') == []
+
+    def test_a_string_target_with_no_dot_names_the_whole_module(self):
+        # The degenerate case IS reported, though every doc sentence frames the
+        # feature as a dotted path. It names the module and nothing narrower,
+        # which is the loudest reading of the line, and the dotted-NAME form
+        # beside it (`getattr(yaml, x)`) has always been reported this way.
+        # Refusing it would mean encoding the callee's own argument validation
+        # -- pytest rejects a dotless target -- which this module does nowhere.
+        source = 'import yaml\n\n\ndef t(mp):\n    mp.setattr("yaml", stub)\n'
+        assert resolutions(source) == [{"kind": "setattr", "handle": "yaml", "attribute": None, "line": 5}]
+
+    def test_a_string_target_spelling_the_source_module_resolves_under_the_alias(self):
+        # `import yaml as y` binds `y`, but the string names the module the way
+        # the import system does -- and "yaml.load" is the string pytest really
+        # resolves. Matching the head against bound names alone dropped exactly
+        # the resolvable spelling and kept the unresolvable one, withholding a
+        # record about a distribution the file plainly imported.
+        source = 'import yaml as y\n\n\ndef t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        assert resolutions(source) == [{"kind": "setattr", "handle": "y", "attribute": None, "line": 5}]
+
+    def test_a_string_target_spelling_the_local_alias_still_resolves(self):
+        # Both spellings answer, and both answer with the BOUND name.
+        source = 'import yaml as y\n\n\ndef t(mp):\n    mp.setattr("y.load", stub)\n'
+        assert resolutions(source) == [{"kind": "setattr", "handle": "y", "attribute": None, "line": 5}]
+
+    def test_a_string_target_names_a_bound_name_never_the_strings_head(self):
+        # `handle` is joined by NAME against a site's `bindings`. Reporting the
+        # string's own head ("yaml") would leave that join matching nothing --
+        # narrower than naming no handle at all, and silently so.
+        source = 'import yaml as y\n\n\ndef t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        handle = resolutions(source)[0]["handle"]
+        assert handle in one(source)["bindings"]
+
+    def test_a_dotted_alias_is_matched_on_the_whole_prefix(self):
+        # `import yaml.loader as yl` binds `yaml.loader`, so "yaml.loader.X"
+        # reaches `yl` and "yaml.load" does not: the second names the parent
+        # package, whose contents are not what `yl` is. Reporting `yl` for it
+        # would be a claim about a binding the line does not touch.
+        reached = 'import yaml.loader as yl\n\n\ndef t(mp):\n    mp.setattr("yaml.loader.Loader", stub)\n'
+        assert resolutions(reached) == [{"kind": "setattr", "handle": "yl", "attribute": None, "line": 5}]
+        parent = 'import yaml.loader as yl\n\n\ndef t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        assert resolutions(parent) == []
+
+    def test_a_from_imported_symbol_is_not_a_module_the_string_can_name(self):
+        # A from-import binds a SYMBOL: patching "yaml.load" does not reach the
+        # contents of `safe_load`, so there is no true statement to make about
+        # that binding. A known gap, named in the readme's open list -- not a
+        # finding that the line reaches nothing.
+        source = 'from yaml import safe_load\n\n\ndef t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        assert resolutions(source) == []
+
+    def test_a_module_bound_twice_is_named_by_the_first_binding(self):
+        # Both names are the same module object, so a consumer joining per
+        # handle reaches the same facts through either; source order makes the
+        # choice deterministic rather than dict-order.
+        source = 'import yaml as y\nimport yaml as z\n\n\ndef t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        assert resolutions(source)[0]["handle"] == "y"
+
+    def test_a_dynamic_import_binding_can_be_named_by_a_string(self):
+        source = (
+            'import importlib\nmod = importlib.import_module("yaml")\n\n\n'
+            'def t(mp):\n    mp.setattr("yaml.load", stub)\n'
+        )
+        assert [r["handle"] for r in resolutions(source) if r["kind"] == "setattr"] == ["mod"]
+
+    def test_a_string_target_this_analysis_cannot_read_names_no_handle(self):
+        # The same answer a computed `import_module(x)` gets, for the same
+        # reason: the shape is present and names nothing this analysis can
+        # attribute. Reporting it nowhere would let a consumer read an empty
+        # `dynamicResolution` as "this file resolves nothing at runtime", which
+        # is the hole the literal form was added to close.
+        unreadable = [
+            'def t(mp, name):\n    mp.setattr(f"yaml.{name}", stub)\n',
+            'def t(mp):\n    mp.setattr("ya" + "ml.load", stub)\n',
+            'def t(mp, name):\n    mp.setattr("yaml.%s" % name, stub)\n',
+            'def t(mp, name):\n    mp.setattr("yaml.{}".format(name), stub)\n',
+        ]
+        for body in unreadable:
+            found = resolutions("import yaml\n\n\n" + body)
+            assert found == [{"kind": "setattr", "handle": None, "attribute": None, "line": 5}], body
+
+    def test_the_literal_half_of_an_f_string_is_not_guessed_into_a_handle(self):
+        # Half the name is computed. A caveat narrowed to a partly-read name is
+        # narrower than the whole-file one `null` asks for, and widening from
+        # `null` to a handle later is the safe direction; guessing now is not.
+        source = 'import yaml\n\n\ndef t(mp, name):\n    mp.setattr(f"yaml.{name}", stub)\n'
+        assert resolutions(source)[0]["handle"] is None
+
+    def test_a_first_argument_that_is_not_a_string_is_still_not_reported(self):
+        # `mp.setattr(obj, "attr", value)` is the far commoner shape, and what
+        # it resolves on is a question about a value. Reporting every expression
+        # as an unreadable target would fill the document with records that
+        # implicate no import.
+        assert resolutions('import yaml\n\n\ndef t(mp, obj):\n    mp.setattr(obj, "attr", stub)\n') == []
+        assert resolutions("import yaml\n\n\ndef t(mp):\n    mp.setattr(load(), stub)\n") == []
+
+    def test_a_string_target_built_elsewhere_is_a_known_gap(self):
+        # The list of readable string shapes is OPEN: a string bound to a name
+        # first is not a shape the AST shows to be a string at the call site.
+        source = 'import yaml\n\n\ndef t(mp, name):\n    target = f"yaml.{name}"\n    mp.setattr(target, stub)\n'
+        assert resolutions(source) == []
+
+    def test_the_builtin_spelling_with_an_unreadable_string_is_not_reported(self):
+        # Same reason as the literal builtin form: the argument is an object,
+        # and a str reaches nothing in yaml however it was built.
+        assert resolutions('import yaml\n\n\ndef t(name):\n    getattr(f"yaml.{name}", name)\n') == []
 
     def test_a_string_target_does_not_make_the_binding_referenced(self):
         # No Name node reads the module, so `referenced` and `bareUse` are

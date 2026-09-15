@@ -412,12 +412,12 @@ that site's `attributes` instead.
 | Field | Meaning |
 | ----- | ------- |
 | `kind` | The callable as the source spells it, from a closed set: `getattr`, `setattr`, `delattr`, `globals`, `locals`, `vars`, `exec`, `eval`, `import_module`, `__import__`. A spelling, not a category invented here. |
-| `handle` | The bound name whose contents are being reached (`yaml`), or `null` when the shape names none. `null` is a fact — "this file evaluates source it never names" — not a missing value. |
+| `handle` | The bound name whose contents are being reached (`yaml`), or `null` when this analysis cannot attribute one. `null` is a fact — "this file evaluates source it never names", "this file resolves a target it computes" — not a missing value. |
 | `attribute` | The dotted remainder when the handle was reached through one (`getattr(yaml.loader, ...)` → `"loader"`), else `null`. Spelled exactly like an `attributes` entry, so the two join without a second grammar. |
 | `line` | 1-based line of the call. |
 
 **Records are per FILE, and `handle` is joined by NAME.** A record is not an import site:
-it has no module, and three of the shapes name no handle at all. The handle it does name
+it has no module, and several of the shapes name no handle at all. The handle it does name
 may have been bound by a different site in the same file — or by more than one — so the
 consumer joins `handle` against each site's `bindings`, rather than the document
 asserting a containment it cannot know. The file is the smallest scope in which the name
@@ -432,18 +432,52 @@ What is reported, and what deliberately is not:
   file never imported implicates no import, and naming it would invite a consumer to match
   it against an unrelated distribution. Neither is a first argument that is not a plain
   dotted name (`getattr(load(), name)`) — what it resolves on is a question about a value.
-- **A first argument written as a STRING is reported for the method spelling**, when its
-  head is a name this file imported: `monkeypatch.setattr("yaml.load", stub)` records
+- **A first argument written as a STRING is reported for the method spelling**, when it
+  names a module this file imported: `monkeypatch.setattr("yaml.load", stub)` records
   `{"kind": "setattr", "handle": "yaml", "attribute": null}`. It reaches into `yaml`
   exactly as the dotted-name form does. **`attribute` is `null` and the rest of the string
   is not split**, because where the path to the object stops and the resolved symbol
   starts is the *callee's* convention — pytest's two-argument form puts the symbol last —
   and splitting on it would publish the resolved symbol under a key that means something
-  else (see the next bullet but one). The BUILTIN spelling is *not* reported:
-  `setattr("yaml.load", stub)` sets an attribute on a `str` and reaches nothing in `yaml`,
-  so a record there would name a handle the line provably does not touch. A string whose
-  head this file never imported (`monkeypatch.setattr("requests.get", stub)`) is not
-  reported either — the same gate as every other shape.
+  else (see the bullet on `getattr`'s literal symbol, below). The BUILTIN spelling is
+  *not* reported: `setattr("yaml.load", stub)` sets an attribute on a `str` and reaches
+  nothing in `yaml`, so a record there would name a handle the line provably does not
+  touch. A string that names no module this file imported
+  (`monkeypatch.setattr("requests.get", stub)`) is not reported either — the same gate as
+  every other shape.
+- **The string may spell the module the way the SOURCE does, and `handle` is still the
+  BOUND name.** `import yaml as y` binds `y`, but `"yaml.load"` is the string pytest
+  actually resolves — it goes through the import system, not through this file's
+  namespace — so both `"yaml.load"` and `"y.load"` record `handle: "y"`. The bound name is
+  what a consumer joins against a site's `bindings`, so reporting the string's own head
+  would leave that join matching nothing, which is narrower than naming no handle at all
+  and silently so. A dotted binding is matched on the whole prefix, not the head:
+  `import yaml.loader as yl` is reached by `"yaml.loader.Loader"` and not by `"yaml.load"`
+  (that names the parent package, whose contents are not what `yl` is). When two names
+  bind one module the first in source order is reported — same module object, same facts
+  through either. A `from yaml import safe_load` is **not** matched this way: it binds a
+  symbol, and patching `"yaml.load"` does not reach the contents of `safe_load`. That last
+  one is a gap, not a finding that the line reaches nothing.
+- **A string target with no dot is reported**, and names the whole module:
+  `monkeypatch.setattr("yaml", stub)` records `{"handle": "yaml", "attribute": null}`,
+  exactly as the dotted-NAME form `getattr(yaml, x)` beside it always has. It is the
+  loudest reading of the line, and refusing it would mean encoding the callee's own
+  argument validation (pytest rejects a dotless target), which this document does nowhere
+  else.
+- **A string target this analysis cannot READ is reported with `handle: null`** —
+  `monkeypatch.setattr(f"yaml.{name}", stub)`, `mp.setattr("ya" + "ml.load", stub)`,
+  `"yaml.%s" % name`, `"yaml.{}".format(name)`. Same answer as a computed
+  `import_module(x)` below, and for the same reason: the shape is present and
+  names nothing this analysis can attribute, which is a fact — reporting it nowhere would
+  let a consumer read an empty `dynamicResolution` as "this file resolves nothing at
+  runtime". The literal half of an f-string is deliberately **not** guessed into a handle;
+  half the name is computed, and a caveat narrowed to a partly-read name is narrower than
+  the whole-file one `null` asks for. Only a first argument the AST shows to BE a string
+  counts — a first argument that is merely an expression (`mp.setattr(obj, "attr",
+  value)`) is far more often an ordinary object being patched, and is still not reported.
+  **The list of readable string shapes is open**: a string bound to a name first
+  (`target = f"yaml.{x}"` then `mp.setattr(target, stub)`) is not a shape the call site
+  shows to be a string, and is reported nowhere.
 - **A string target does not make the binding `referenced` or `bareUse`.** No expression
   reads the module, so the site's own facts are unmoved; the record is the fact, and it is
   joined to the site by NAME like every other record.

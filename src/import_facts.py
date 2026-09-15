@@ -34,7 +34,7 @@ COMPUTED ``import_module``/``__import__`` all reach a module's contents without
 an import statement naming them, and the AST sees every one of them. Each file
 entry carries them in ``dynamicResolution``, with the HANDLE the shape names
 (``getattr(yaml.loader, x)`` -> ``yaml`` + ``loader``) or an explicit
-``handle: null`` where it names none -- a consumer attributes these per handle,
+``handle: null`` where none can be attributed -- a consumer reads these per handle,
 so a bare "this file does dynamic things" flag would be almost useless, and
 "names nothing" is a different fact from "not present". The list is per FILE and
 joined by NAME: a record is not an import site, and the handle may have been
@@ -608,8 +608,40 @@ def _record(
     )
 
 
-def _string_handle(expr: ast.expr, handles: Set[str]) -> Optional[str]:
-    """The bound name a string TARGET names (``"yaml.load"`` -> ``yaml``), else ``None``.
+def _module_bindings(sites: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
+    """``(source module path, bound name)`` for every site that binds a MODULE.
+
+    A string target names the module the way the SOURCE does (``"yaml.load"``),
+    which is not always the way this file does: ``import yaml as y`` binds
+    ``y``, and pytest resolves the string through the import system, not through
+    this file's namespace. Matching the string's head against bound names alone
+    therefore dropped the spelling that actually resolves and kept the one that
+    does not -- ``"y.load"`` was reported, ``"yaml.load"`` was silence, on a file
+    that plainly imported the distribution.
+
+    Only ``import`` and ``dynamic`` sites are listed: their binding IS the
+    module object the string reaches into, so naming it is a true statement
+    about that name. A from-import binds a SYMBOL -- patching ``"yaml.load"``
+    does not reach the contents of ``safe_load`` -- so ``from yaml import
+    safe_load`` beside ``mp.setattr("yaml.load", stub)`` is still reported
+    nowhere. That is a known gap rather than a decision that it reaches
+    nothing; see the readme's open list.
+    """
+    pairs: List[Tuple[str, str]] = []
+    for site in sites:
+        if site["kind"] not in (KIND_IMPORT, KIND_DYNAMIC):
+            continue
+        imported = site.get("imported")
+        if not imported:
+            continue
+        for name in site["bindings"]:
+            if name != "*":
+                pairs.append((imported, name))
+    return pairs
+
+
+def _string_handle(target: str, handles: Set[str], modules: List[Tuple[str, str]]) -> Optional[str]:
+    """The bound name a string TARGET reaches (``"yaml.load"`` -> ``yaml``), else ``None``.
 
     The other spelling of the same idiom: ``monkeypatch.setattr("yaml.load",
     stub)`` reaches into ``yaml`` exactly as ``monkeypatch.setattr(yaml.loader,
@@ -619,23 +651,81 @@ def _string_handle(expr: ast.expr, handles: Set[str]) -> Optional[str]:
     boundary: the standing gate is that a handle the file never imported
     implicates no import, and this string names one the file DID import.
 
-    Only the HEAD is returned, and the rest of the string is deliberately
-    dropped. Where the path to the object stops and the resolved symbol starts
-    is the CALLEE's convention -- pytest's two-argument form puts the symbol
-    last (``"yaml.load"``), the three-argument form does not -- and this module
-    reports Python facts, not pytest's signature. Reporting the tail as
-    ``attribute`` would also publish the resolved symbol under a key that means
-    "the dotted remainder the handle was reached through", which is the narrowing
-    the document refuses for ``getattr(yaml, "load")``. The handle is the fact.
+    Two spellings can name it. The head may be a name this file BOUND
+    (``import yaml`` -> ``"yaml.load"``), or the string may spell the module the
+    way the SOURCE does while this file binds it under another name
+    (``import yaml as y`` -> ``"yaml.load"``, which is the string pytest
+    resolves). Both are answered with the BOUND name, never with the string's
+    own head: ``handle`` is joined by NAME against a site's ``bindings``, so a
+    handle no site bound would leave the consumer's join matching nothing --
+    narrower than naming no handle at all, and silently so. The second form
+    matches on the whole dotted PREFIX, not the head, because ``import
+    yaml.loader as yl`` binds ``yaml.loader``: ``"yaml.loader.Loader"`` reaches
+    ``yl`` and ``"yaml.load"`` does not. When several names bind one module the
+    first in source order is reported; they are the same module object, so the
+    facts a consumer reaches through either are the same.
+
+    Only the HEAD of the match is returned, and the rest of the string is
+    deliberately dropped. Where the path to the object stops and the resolved
+    symbol starts is the CALLEE's convention -- pytest's two-argument form puts
+    the symbol last (``"yaml.load"``), the three-argument form does not -- and
+    this module reports Python facts, not pytest's signature. Reporting the tail
+    as ``attribute`` would also publish the resolved symbol under a key that
+    means "the dotted remainder the handle was reached through", which is the
+    narrowing the document refuses for ``getattr(yaml, "load")``. The handle is
+    the fact.
+
+    A target with no dot at all (``"yaml"``) is the degenerate case and is
+    reported: it names the whole module, which is the loudest reading of the
+    line, and the dotted-NAME form beside it (``getattr(yaml, x)``) has always
+    been reported the same way. Refusing it would mean encoding pytest's own
+    argument validation, which this module does not do anywhere else.
     """
-    if not isinstance(expr, ast.Constant) or not isinstance(expr.value, str):
-        return None
-    head = expr.value.split(".")[0]
-    return head if head in handles else None
+    head = target.split(".")[0]
+    if head in handles:
+        return head
+    for imported, name in modules:
+        if target == imported or target.startswith(imported + "."):
+            return name
+    return None
+
+
+def _is_string_expression(expr: ast.expr) -> bool:
+    """Whether the AST shows this expression to BE a string, literal or not.
+
+    A closed set of shapes: a literal, an f-string, ``+``/``%`` on one, and
+    ``.format()``/``.join()`` called on one. It exists to separate "a string
+    target whose value this analysis cannot read" from "an object", because the
+    two get opposite treatment -- the first is reported with ``handle: null``,
+    the second is not reported at all (what a value resolves on is a question
+    about the value). ``monkeypatch.setattr(obj, "attr", value)`` is the reason
+    the separation has to be this strict: a first argument that is merely an
+    expression is far more often an ordinary object being patched, and reporting
+    every one of those would fill the document with records that implicate no
+    import.
+
+    The list is open by construction: a string built somewhere else and passed
+    in as a name (``target = f"yaml.{x}"`` then ``mp.setattr(target, stub)``) is
+    not a shape this can see, and is reported nowhere.
+    """
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, str)
+    if isinstance(expr, ast.JoinedStr):
+        return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+        return _is_string_expression(expr.left) or _is_string_expression(expr.right)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+        if expr.func.attr in ("format", "join"):
+            return _is_string_expression(expr.func.value)
+    return False
 
 
 def _attribute_resolution(
-    node: ast.Call, called: str, via_attribute: bool, handles: Set[str]
+    node: ast.Call,
+    called: str,
+    via_attribute: bool,
+    handles: Set[str],
+    modules: List[Tuple[str, str]],
 ) -> Optional["_OrderedResolution"]:
     """``getattr``/``setattr``/``delattr`` on a handle this file imported.
 
@@ -653,6 +743,16 @@ def _attribute_resolution(
     module would have invented. A receiver means the callee decides what the
     string denotes, and every library that spells it this way (pytest's
     ``monkeypatch``) reads it as a dotted path to the target.
+
+    A string this analysis cannot READ -- ``mp.setattr(f"yaml.{name}", stub)``,
+    ``mp.setattr("ya" + "ml.load", stub)`` -- is reported with ``handle: null``,
+    the same answer a computed ``import_module(x)`` gets and for the same
+    reason: the shape is present and names nothing this analysis can attribute,
+    which is a fact, and reporting it nowhere would let a consumer read an empty
+    ``dynamicResolution`` as "this file resolves nothing at runtime". Guessing a
+    handle from the literal half of an f-string is the other direction and is
+    not taken: half the name is computed, and a caveat narrowed to a partly-read
+    name is narrower than the whole-file one that ``null`` asks for.
     """
     if not node.args:
         return None
@@ -663,19 +763,24 @@ def _attribute_resolution(
         return _record(called, node, handle[0], handle[1] or None)
     if not via_attribute:
         return None
-    named = _string_handle(node.args[0], handles)
-    if named is None:
-        return None
-    return _record(called, node, named)
+    first = node.args[0]
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        named = _string_handle(first.value, handles, modules)
+        return None if named is None else _record(called, node, named)
+    if _is_string_expression(first):
+        return _record(called, node)
+    return None
 
 
-def _call_resolution(node: ast.Call, handles: Set[str]) -> Optional["_OrderedResolution"]:
+def _call_resolution(
+    node: ast.Call, handles: Set[str], modules: List[Tuple[str, str]]
+) -> Optional["_OrderedResolution"]:
     """The dynamic-resolution record for one call, if it is one of the shapes."""
     called, via_attribute = _called_name(node)
     if called is None:
         return None
     if called in _ATTRIBUTE_CALLS:
-        return _attribute_resolution(node, called, via_attribute, handles)
+        return _attribute_resolution(node, called, via_attribute, handles, modules)
     if called in _EVAL_CALLS and not via_attribute:
         # ``exec``/``eval`` run source this analysis never sees; the handles are
         # inside a string, so the record names none.
@@ -713,8 +818,9 @@ def collect_dynamic_resolution(tree: ast.AST, sites: List[Dict[str, Any]]) -> Li
     """Every dynamic-resolution record in one parsed module, in source order.
 
     PER FILE, not per site, for two reasons. A record is not an import site: it
-    has no module, and three of the shapes (``globals()[...]``, ``exec``, a
-    computed ``import_module``) name no handle at all, so attaching them to a
+    has no module, and several of the shapes (``globals()[...]``, ``exec``, a
+    computed ``import_module``, a string target this analysis cannot read) name
+    no handle at all, so attaching them to a
     site would mean either dropping them -- "names nothing" is a fact, and a
     different one from "not present" -- or repeating every one of them on every
     site in the file. And a ``getattr`` names a HANDLE, which may well have been
@@ -726,17 +832,20 @@ def collect_dynamic_resolution(tree: ast.AST, sites: List[Dict[str, Any]]) -> Li
 
     ``handles`` is every name bound by an import in this file, star imports
     excluded (``*`` binds unknowable names, so it can neither confirm nor deny a
-    handle). Records are sorted by position, never by dict iteration, so the
-    document is byte-stable.
+    handle); ``modules`` is the same set seen from the source's side, for a
+    string target that spells a module the way it is published rather than the
+    way this file aliased it (``_module_bindings``). Records are sorted by
+    position, never by dict iteration, so the document is byte-stable.
     """
     handles = {name for site in sites for name in site["bindings"] if name != "*"}
+    modules = _module_bindings(sites)
     ordered: List[_OrderedResolution] = []
     for node in ast.walk(tree):
         found: Optional[_OrderedResolution] = None
         if isinstance(node, ast.Subscript):
             found = _namespace_resolution(node, handles)
         elif isinstance(node, ast.Call):
-            found = _call_resolution(node, handles)
+            found = _call_resolution(node, handles, modules)
         if found is not None:
             ordered.append(found)
     ordered.sort(key=lambda pair: pair[0])

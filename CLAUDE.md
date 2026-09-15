@@ -234,7 +234,33 @@ python src/checker.py --validate .
   callee's convention (pytest's two-argument form puts the symbol last), not a
   Python fact, and publishing the tail would smuggle in the resolved symbol the
   next sentence refuses. A string target moves no site's `referenced`/`bareUse`:
-  nothing reads the module. `exec`/`eval`/`globals` and
+  nothing reads the module. **The string names the module the way the SOURCE
+  does at least as often as the way this file does, and `handle` is the BOUND
+  name either way** (`_module_bindings`): `import yaml as y` binds `y` while
+  `"yaml.load"` is the string pytest actually resolves, and matching the head
+  against bound names alone reported `"y.load"` — which resolves nowhere — and
+  said nothing about `"yaml.load"`, withholding a record on a file that plainly
+  imported the distribution (invariant 1's direction, caught by adversarial
+  review). Reporting the string's own head instead would be worse than silence:
+  `handle` is joined by NAME against a site's `bindings`, so a handle no site
+  bound narrows the consumer's join to nothing. A dotted binding matches on the
+  whole PREFIX (`import yaml.loader as yl` is reached by `"yaml.loader.X"`, not
+  by `"yaml.load"`), only `import`/`dynamic` sites are eligible (a from-import
+  binds a SYMBOL, and patching `yaml.load` does not reach `safe_load` — a named
+  gap, not a claim that the line reaches nothing), and a module bound twice is
+  named by the first binding in source order. **A string with no dot IS
+  reported** (`mp.setattr("yaml", stub)` -> `handle: "yaml"`): it names the whole
+  module, the loudest reading, and refusing it would mean encoding pytest's own
+  argument validation. **A string this analysis cannot READ — an f-string, a
+  concatenation, `%`, `.format()`/`.join()` — is reported with `handle: null`**,
+  the same answer a computed `import_module(x)` gets: the shape is present and
+  names nothing attributable, and silence would let a consumer read an empty
+  `dynamicResolution` as "resolves nothing at runtime". The literal half of an
+  f-string is NOT guessed into a handle (half the name is computed, and
+  narrowing a caveat is the one-way dangerous direction); only a first argument
+  the AST shows to BE a string counts, because `mp.setattr(obj, "attr", v)` is
+  far commoner and implicates no import. That shape list is OPEN — a string
+  bound to a name first is reported nowhere. `exec`/`eval`/`globals` and
   friends match only the bare-name call (`df.eval(...)` is somebody else's
   method), and records sort by (line, column) so the list never rides AST-walk
   order. The literal symbol of `getattr(yaml, "load")` is deliberately NOT
