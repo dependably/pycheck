@@ -23,7 +23,7 @@ PIP_CONFIG_FILE=./pip.conf pip install -e ".[dev]"
 
 ### 2. Build and Install a Distribution Package
 
-The distribution is `Dependably.pycheck` (this checkout is version `1.5.0`, from
+The distribution is `Dependably.pycheck` (this checkout is version `1.6.0`, from
 `pyproject.toml` — that file is the authority if this line ever drifts). Build the
 wheel and source distribution locally, then install the built artifact:
 
@@ -35,10 +35,10 @@ pip install build
 python -m build
 
 # Install the freshly built wheel
-pip install dist/dependably_pycheck-1.5.0-py3-none-any.whl
+pip install dist/dependably_pycheck-1.6.0-py3-none-any.whl
 
 # Or install the source distribution
-pip install dist/dependably_pycheck-1.5.0.tar.gz
+pip install dist/dependably_pycheck-1.6.0.tar.gz
 ```
 
 `python -m build` normalizes the project name (`Dependably.pycheck`) to
@@ -74,9 +74,15 @@ PIP_CONFIG_FILE=./pip.conf pip install "Dependably.pycheck"
 ```
 
 The registry serves the versions that have actually been released, which can lag this
-checkout — `git tag` and `CHANGELOG.md` are what say which. `--imports` needs 1.4.0 or
-later, and its full facts document (`imported`, `bareUse`, `dynamicResolution`) needs
-1.5.0.
+checkout — `git tag` and `CHANGELOG.md` are what say which. The mode itself needs 1.4.0
+or later; past that, gate on the DOCUMENT rather than on the tool. `documentType` says
+which document you are holding and `schemaVersion` says what is in it, independently of
+the tool's own version (see the readme's `schemaVersion` section). The one gap that rule
+cannot close backwards is 1.5.0's `imported` / `bareUse` / `dynamicResolution`, which
+were added while the number stayed at `1.0` — that is exactly why the number now moves,
+and a consumer that must run against a 1.4.0/1.5.0 build has to probe for those keys.
+From `schemaVersion` `1.1` (pycheck 1.6.0, which also reads `.pyi` stubs and carries a
+machine-stable `code` on every `unanalyzable` entry) the version is the answer.
 
 ## Usage
 
