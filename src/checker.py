@@ -1714,7 +1714,14 @@ class ImportChecker:
             if not file_path.is_file():
                 raise ImportCheckerError(f"Path is not a file: {file_path}")
 
-            # Check if file is a Python file
+            # Check if file is a Python file. Spelled out rather than read from
+            # ``PYTHON_SUFFIXES`` ON PURPOSE: this is the SECOND, independent
+            # guard keeping ``--cleanup`` off a ``.pyi``, and widening the
+            # constant (which ``--imports`` did want widened) must not widen
+            # this too. A stub exists to re-export, so "unused" there does not
+            # mean what it means here, and a rewrite deletes API rather than
+            # dead code. Pinned at CLI altitude by
+            # ``test_cleanup_over_a_tree_of_stubs_rewrites_none_of_them``.
             if file_path.suffix not in [".py", ".pyw"]:
                 self.log_verbose(f"Skipping non-Python file: {file_path}")
                 return

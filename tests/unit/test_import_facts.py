@@ -1168,6 +1168,40 @@ class TestStubFiles:
             "stub.pyi",
         ]
 
+    def test_cleanup_over_a_tree_of_stubs_rewrites_none_of_them(self, tmp_path):
+        # The altitude that matters: the failure mode here is DATA LOSS, and the
+        # test above stops at the function that picks files. This one runs the
+        # CLI over a tree and weighs the bytes. A stub's unused import is not
+        # unused in the sense --cleanup means -- a stub exists to re-export --
+        # so rewriting one would delete API, not dead code.
+        #
+        # Two independent guards stand between --cleanup and a stub (the suffix
+        # set discovery is handed, and process_file's own suffix check), so this
+        # only goes red when BOTH are gone -- which is the point of testing the
+        # route rather than either boundary. Verified by removing both: the
+        # stubs come back empty.
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "app.py").write_text("import os\nimport yaml\n\nprint(yaml)\n")
+        stubs = {
+            tmp_path / "pkg" / "app.pyi": "import os\nimport yaml\nfrom typing import Any\n",
+            tmp_path / "pkg" / "deep" / "other.pyi": "import boto3\n",
+        }
+        (tmp_path / "pkg" / "deep").mkdir()
+        for path, text in stubs.items():
+            path.write_text(text)
+        before = {path: path.read_bytes() for path in stubs}
+
+        with patch.object(sys, "argv", ["checker.py", "--cleanup", str(tmp_path)]):
+            main()
+
+        for path, original in before.items():
+            assert path.read_bytes() == original, path
+        # No stub was even opened for writing, so no stub has a backup...
+        assert sorted(p.name for p in tmp_path.rglob("*.backup")) == ["app.py.backup"]
+        # ...and the .py beside them WAS rewritten, so this did not pass by
+        # cleanup quietly doing nothing to the tree.
+        assert (tmp_path / "pkg" / "app.py").read_text() == "import yaml\n\nprint(yaml)\n"
+
     def test_a_stub_beside_its_implementation_is_a_second_file(self, tmp_path):
         (tmp_path / "mod.py").write_text("import yaml\n")
         (tmp_path / "mod.pyi").write_text("import yaml\n")
