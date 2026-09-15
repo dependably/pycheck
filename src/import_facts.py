@@ -945,7 +945,9 @@ def analyze_file(file_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[Un
         return None, UnanalyzablePath(CODE_ANALYSIS_ERROR, f"analysis error: {type(exc).__name__}")
 
 
-def _discover(target: Path, recursive: bool, on_skip: Optional[Callable[[Path, str], None]] = None) -> List[Path]:
+def _discover(
+    target: Path, recursive: bool, on_skip: Optional[Callable[[Path, UnanalyzablePath], None]] = None
+) -> List[Path]:
     """Files to scan: an explicitly named file whatever its suffix, else the tree.
 
     A directory scan picks up ``FACTS_SUFFIXES`` -- ``.py``/``.pyw`` plus
