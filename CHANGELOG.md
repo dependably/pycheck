@@ -6,24 +6,9 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ## [Unreleased]
 
-### Changed
 
-- **The release pipeline is now tag-driven.** `publish` (upload to the private
-  registry) and `publish-github` (mirror to GitHub) were gated on a manual job
-  on the default branch, so a published wheel had no immutable ref behind it —
-  a consumer could not pin to anything verifiable, and a reader could not tell
-  which commit produced it. Both are now gated on an annotated `vX.Y.Z` tag
-  instead, verified by a new `validate-release-tag` job: the tag must be
-  annotated (not lightweight), its commit must be the one the pipeline is
-  running on, that commit must be an ancestor of the default branch, and
-  `pyproject.toml`'s version must match the tag — the exact check that would
-  have caught 1.5.0/1.6.0 shipping unreleased and out of sync with the last
-  pushed tag (moonlitlabs/pycheck#29). Manual approval is unchanged.
-
-## [1.6.0] - 2026-09-14
-
+## [1.6.0] - 2026-09-15
 ### Added
-
 - **A stable `code` on every `unanalyzable` entry**, beside the existing human `reason`:
   `unreadable`, `syntax-error`, `parse-error`, `analysis-error`, `internal-error`,
   `symlinked-directory`, `unlistable-directory` (`import_facts.UNANALYZABLE_CODES`, and a
@@ -71,8 +56,8 @@ All notable changes to `pycheck` are documented here. The format is based on
   record a 1.6.0-to-date build emitted is emitted unchanged, and `schemaVersion` stays at
   `1.1`.
 
-### Documentation
 
+### Documentation
 - **`INSTALL.md` and `readme.md` now agree with each other and with `pyproject.toml`.**
   `INSTALL.md` quoted version `1.2.1` throughout, listed two console scripts where
   `[project.scripts]` defines three (`pycheck`, plus the `import-checker` /
@@ -92,8 +77,8 @@ All notable changes to `pycheck` are documented here. The format is based on
   was a third copy of the version (still `1.2.4`) and re-exports `checker.__version__`
   instead.
 
-### Changed
 
+### Changed
 - **The `--imports` document's `schemaVersion` is now `1.1`, and the two document types
   version independently.** `schemaVersion` describes the DOCUMENT, not the tool: MINOR
   for a purely additive change (read it, note it, proceed), MAJOR when something released
@@ -106,6 +91,17 @@ All notable changes to `pycheck` are documented here. The format is based on
   document is in hand, so it is the key the version is read beside. 1.4.0 and 1.5.0 each
   grew this document while the number stayed at `1.0`, which is why the only consumer
   probes for key presence rather than comparing versions.
+- **The release pipeline is now tag-driven.** `publish` (upload to the private
+  registry) and `publish-github` (mirror to GitHub) were gated on a manual job
+  on the default branch, so a published wheel had no immutable ref behind it —
+  a consumer could not pin to anything verifiable, and a reader could not tell
+  which commit produced it. Both are now gated on an annotated `vX.Y.Z` tag
+  instead, verified by a new `validate-release-tag` job: the tag must be
+  annotated (not lightweight), its commit must be the one the pipeline is
+  running on, that commit must be an ancestor of the default branch, and
+  `pyproject.toml`'s version must match the tag — the exact check that would
+  have caught 1.5.0/1.6.0 shipping unreleased and out of sync with the last
+  pushed tag (moonlitlabs/pycheck#29). Manual approval is unchanged.
 
 ## [1.5.0] - 2026-09-12
 
