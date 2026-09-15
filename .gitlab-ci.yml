@@ -1,12 +1,15 @@
 # CI/CD pipeline for pycheck
 #
-# Flow:  test  →  build  →  sbom  →  publish (manual approval, default branch only)
+# Flow:  test  →  build  →  sbom  →  publish (manual approval, annotated vX.Y.Z tag only)
 #
-#   test     lint + unit tests + security scans on every push/MR
+#   test     lint + unit tests + security scans on every push/MR, plus
+#            validate-release-tag (annotated-tag / commit-identity / version-match
+#            checks) on a release-tag pipeline only
 #   build    wheel + sdist (python -m build), kept as a job artifact
 #   sbom     generate a CycloneDX SBOM (every pipeline); publish it to a
 #            Dependency-Track server on the default branch
-#   publish  manual gate that uploads the built distributions to the private
+#   publish  manual gate, reachable only once a `vX.Y.Z` tag's identity is
+#            verified, that uploads the built distributions to the private
 #            registry; a sibling `publish-github` job mirrors the source to the
 #            public GitHub repo (re-validated by .github/workflows/ci.yml there)
 #
@@ -38,6 +41,13 @@ variables:
   DEP_IMAGE_REGISTRY: "dependably.northwardlabs.ca"
 
 # Avoid running a branch pipeline AND an MR pipeline at once when an MR is open.
+#
+# Any tag creates a pipeline (so a non-release tag doesn't just silently do
+# nothing and confuse whoever pushed it); which JOBS actually run on it is
+# narrowed separately by each job's own `rules:` — only `validate-release-tag`,
+# `publish` and `publish-github` match `.release-tag-rule` below, so a tag that
+# doesn't look like `vX.Y.Z` still runs the ordinary quality gate (lint, tests,
+# secret scans, build, sbom) but never reaches the publish stage.
 workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -50,6 +60,16 @@ workflow:
   # jobs, see below) are cancelled.
   auto_cancel:
     on_new_commit: interruptible
+
+# Release-tag predicate — single source of truth, referenced from
+# validate-release-tag/publish/publish-github so the regex lives in exactly one
+# place. Modeled on sbom-reach's `.release-tag-rule`
+# (SBOM-Reachability/.gitlab-ci.yml) and docs/releasing.md there. Deliberately
+# requires the `push` pipeline source: a tag pipeline is always a `push` in
+# GitLab's model, and pinning it here means a hypothetical future trigger type
+# can never accidentally satisfy this rule.
+.release-tag-rule: &release-tag-rule
+  if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
 
 # Jobs are interruptible by default so workflow:auto_cancel can cancel redundant
 # runs; the publish / sbom-publish jobs override this to false (don't kill an
@@ -98,6 +118,52 @@ stages:
     - *registry_setup
     - python -m pip install --upgrade pip
     - pip install -e ".[dev]"
+
+# Tag-identity gate for a release (Dependably.pycheck#29): the single authority
+# for what a `vX.Y.Z` tag is allowed to mean. Runs in the `test` stage so a
+# failure here blocks `build`/`sbom`/`publish` through ordinary stage ordering —
+# no extra `needs:` plumbing required, since this repo's pipeline has no other
+# release-required-jobs abstraction to keep in sync.
+#
+# Checks, in order: the tag is annotated (a lightweight tag carries no
+# tagger/message and is trivially force-movable); the tag's commit is the one
+# this pipeline is running on (no re-tagging a ref out from under a pipeline);
+# that commit is an ancestor of the default branch (no releasing off a stray
+# branch); and `pyproject.toml`'s `project.version` matches the tag — the exact
+# check that would have caught 1.5.0/1.6.0 shipping under the wrong number.
+# Modeled on sbom-reach's `validate-release-tag`
+# (SBOM-Reachability/.gitlab-ci.yml), narrowed to what this repo's single
+# publishable package needs; ancestor-of-`origin/main`, not a DAG of jobs, is
+# the whole "reproducible from a ref" guarantee here.
+validate-release-tag:
+  stage: test
+  rules:
+    - *release-tag-rule
+  variables:
+    GIT_DEPTH: 0
+    GIT_STRATEGY: fetch
+  before_script:
+    - apt-get update && apt-get install --yes --no-install-recommends git
+  script:
+    - |
+      set -eu
+      TAG="$CI_COMMIT_TAG"
+      VERSION="${TAG#v}"
+      git fetch origin --tags --force
+      git fetch origin "$CI_DEFAULT_BRANCH"
+      [ "$(git cat-file -t "$TAG")" = "tag" ] \
+        || { echo "ERROR: tag $TAG must be annotated (git tag -a), not lightweight" >&2; exit 1; }
+      TAG_COMMIT=$(git rev-parse "${TAG}^{commit}")
+      [ "$TAG_COMMIT" = "$CI_COMMIT_SHA" ] \
+        || { echo "ERROR: tag $TAG points at $TAG_COMMIT, pipeline ran on $CI_COMMIT_SHA" >&2; exit 1; }
+      git merge-base --is-ancestor "$TAG_COMMIT" "origin/$CI_DEFAULT_BRANCH" \
+        || { echo "ERROR: tag commit $TAG_COMMIT not reachable from origin/$CI_DEFAULT_BRANCH" >&2; exit 1; }
+      FILE_VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+      [ -n "$FILE_VERSION" ] \
+        || { echo "ERROR: could not read project.version from pyproject.toml" >&2; exit 1; }
+      [ "$FILE_VERSION" = "$VERSION" ] \
+        || { echo "ERROR: tag $TAG implies version $VERSION but pyproject.toml has $FILE_VERSION" >&2; exit 1; }
+      echo "Tag identity verified: $TAG -> $TAG_COMMIT (version $VERSION, ancestor of $CI_DEFAULT_BRANCH)"
 
 lint:
   stage: test
@@ -296,9 +362,16 @@ sbom-publish:
         *) echo "SBOM upload failed (HTTP $status):" >&2; cat /tmp/bom.out >&2; exit 1;;
       esac
 
-# Upload built distributions to the private registry. Manual approval, default
-# branch only, serialized. Bump the version to release — uploading an existing
-# version fails. The `test`/`build` stages are the authoritative quality gate.
+# Upload built distributions to the private registry. Gated on an annotated
+# `vX.Y.Z` tag rather than the default branch (Dependably.pycheck#29) — a
+# published artefact is then reproducible from a ref: `validate-release-tag`
+# (which sits earlier in this same pipeline, in the `test` stage) has already
+# proven the tag is annotated, points at this pipeline's commit, that commit is
+# an ancestor of the default branch, and `pyproject.toml`'s version matches the
+# tag, so by the time this job is offered the tag identity is trustworthy.
+# Manual approval kept, serialized. The tag itself is the version to bump —
+# uploading an existing version fails. The `test`/`build` stages (which run on
+# every tag pipeline too, via `workflow:`) are the authoritative quality gate.
 publish:
   stage: publish
   interruptible: false  # don't cancel an in-flight registry upload
@@ -306,7 +379,7 @@ publish:
     - build
   resource_group: publish
   rules:
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - <<: *release-tag-rule
       when: manual
       allow_failure: false
   before_script:
@@ -339,14 +412,17 @@ publish:
 
 # Mirror the source to the public GitHub repo (dependably/pycheck). It sits
 # in the final `publish` stage with no `needs:`, so GitLab only makes it
-# available once EVERY earlier-stage job (test/build/sbom) on main has passed —
-# i.e. "only when main is green." Manual approval, default branch only,
-# serialized. Pushes this commit (and tags) to GitHub's main; the GitHub Actions
-# CI (.github/workflows/ci.yml) then re-runs trufflehog/tests/build there against
+# available once EVERY earlier-stage job (test/build/sbom, plus
+# validate-release-tag) on this tag pipeline has passed — i.e. "only when the
+# release tag is verified and green." Gated on the same annotated `vX.Y.Z` tag
+# as `publish` (Dependably.pycheck#29), not the default branch, for the same
+# reproducible-from-a-ref reason. Manual approval kept, serialized. Pushes this
+# commit (and tags) to GitHub's main; the GitHub Actions CI
+# (.github/workflows/ci.yml) then re-runs trufflehog/tests/build there against
 # the public registries.
 #
 # Required CI/CD variable (Settings → CI/CD → Variables, "Masked", PROTECTED so
-# only the default branch can read it):
+# only a protected ref — the default branch or a protected `v*` tag — can read it):
 #   GITHUB_TOKEN  GitHub PAT (or fine-grained token) with `contents: write` on
 #                 dependably/pycheck
 publish-github:
@@ -359,7 +435,7 @@ publish-github:
     GIT_STRATEGY: clone
     GIT_DEPTH: 0
   rules:
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - <<: *release-tag-rule
       when: manual
       allow_failure: false
   before_script:

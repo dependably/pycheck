@@ -6,6 +6,20 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **The release pipeline is now tag-driven.** `publish` (upload to the private
+  registry) and `publish-github` (mirror to GitHub) were gated on a manual job
+  on the default branch, so a published wheel had no immutable ref behind it —
+  a consumer could not pin to anything verifiable, and a reader could not tell
+  which commit produced it. Both are now gated on an annotated `vX.Y.Z` tag
+  instead, verified by a new `validate-release-tag` job: the tag must be
+  annotated (not lightweight), its commit must be the one the pipeline is
+  running on, that commit must be an ancestor of the default branch, and
+  `pyproject.toml`'s version must match the tag — the exact check that would
+  have caught 1.5.0/1.6.0 shipping unreleased and out of sync with the last
+  pushed tag (moonlitlabs/pycheck#29). Manual approval is unchanged.
+
 ## [1.6.0] - 2026-09-14
 
 ### Added
