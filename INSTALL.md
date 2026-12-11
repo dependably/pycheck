@@ -23,7 +23,7 @@ PIP_CONFIG_FILE=./pip.conf pip install -e ".[dev]"
 
 ### 2. Build and Install a Distribution Package
 
-The distribution is `Dependably.pycheck` (this checkout is version `1.6.0`, from
+The distribution is `Dependably.pycheck` (this checkout is version `1.6.1`, from
 `pyproject.toml` — that file is the authority if this line ever drifts). Build the
 wheel and source distribution locally, then install the built artifact:
 
@@ -35,10 +35,10 @@ pip install build
 python -m build
 
 # Install the freshly built wheel
-pip install dist/dependably_pycheck-1.6.0-py3-none-any.whl
+pip install dist/dependably_pycheck-1.6.1-py3-none-any.whl
 
 # Or install the source distribution
-pip install dist/dependably_pycheck-1.6.0.tar.gz
+pip install dist/dependably_pycheck-1.6.1.tar.gz
 ```
 
 `python -m build` normalizes the project name (`Dependably.pycheck`) to

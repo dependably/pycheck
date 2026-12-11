@@ -192,7 +192,19 @@ def apply_rule_severities(result: ValidationResult, rules: Dict[str, Any]) -> Va
 
     errors: List[ValidationError] = []
     warnings: List[ValidationWarning] = []
-    for err in result.errors:
+    _remap_errors(result.errors, rules, errors, warnings)
+    _remap_warnings(result.warnings, rules, errors, warnings)
+
+    return ValidationResult(valid=not errors, errors=errors, warnings=warnings, info=result.info)
+
+
+def _remap_errors(
+    source: Sequence[ValidationError],
+    rules: Dict[str, Any],
+    errors: List[ValidationError],
+    warnings: List[ValidationWarning],
+) -> None:
+    for err in source:
         severity = None if err.code in _SECURITY_CODES else rule_severity(rules, rule_for_code(err.code))
         if severity == "off":
             continue
@@ -200,7 +212,15 @@ def apply_rule_severities(result: ValidationResult, rules: Dict[str, Any]) -> Va
             warnings.append(ValidationWarning(err.code, str(err), err.line))
         else:
             errors.append(err)
-    for warn in result.warnings:
+
+
+def _remap_warnings(
+    source: Sequence[ValidationWarning],
+    rules: Dict[str, Any],
+    errors: List[ValidationError],
+    warnings: List[ValidationWarning],
+) -> None:
+    for warn in source:
         severity = rule_severity(rules, rule_for_code(warn.code))
         if severity == "off":
             continue
@@ -208,8 +228,6 @@ def apply_rule_severities(result: ValidationResult, rules: Dict[str, Any]) -> Va
             errors.append(ValidationError(warn.message, warn.code, warn.line))
         else:
             warnings.append(warn)
-
-    return ValidationResult(valid=not errors, errors=errors, warnings=warnings, info=result.info)
 
 
 def run_validators(
@@ -246,7 +264,7 @@ def run_validators(
     # Load the shared .dependably config once: the registry allowlist, the
     # suppression exceptions, and the file's failOn gate all come from it.
     config = load_config(target, config_path)
-    _emit_config_warnings(config.get("warnings", []), json_mode)
+    _emit_config_warnings(config.get("warnings", []))
     if allowed_hosts is None:
         allowed_hosts = config["allowed_registry_hosts"]
     # CLI --fail-on overrides the file's failOn (spec §4.3).
@@ -265,9 +283,7 @@ def run_validators(
 
     # Apply .dependably exceptions: suppressed findings are still reported (with
     # suppressed:true) but do not gate. Operational findings never suppress.
-    findings, suppressed_error_count, suppressed_count = _apply_exceptions(
-        findings, config.get("exceptions", []), json_mode
-    )
+    findings, suppressed_error_count, suppressed_count = _apply_exceptions(findings, config.get("exceptions", []))
     # A suppressed error no longer gates the run.
     gating_errors = total_errors - suppressed_error_count
 
@@ -297,7 +313,7 @@ def run_validators(
     return exit_code
 
 
-def _emit_config_warnings(warnings: Sequence[Any], json_mode: bool) -> None:
+def _emit_config_warnings(warnings: Sequence[Any]) -> None:
     """Print .dependably deprecation / unknown-key warnings to stderr (spec §2.7).
 
     Warnings never affect exit codes or the JSON payload; they go to stderr in
@@ -326,7 +342,6 @@ def _finding_match_shape(finding: Dict[str, Any]) -> Dict[str, Any]:
 def _apply_exceptions(
     findings: List[Dict[str, Any]],
     exceptions: Sequence[Dict[str, Any]],
-    json_mode: bool,
 ) -> Tuple[List[Dict[str, Any]], int, int]:
     """Suppress findings matched by a live ``.dependably`` exception.
 
@@ -353,7 +368,7 @@ def _apply_exceptions(
             tagged.append(shape)
 
     result = apply_exceptions(tagged, exceptions)
-    _report_exception_health(result, json_mode)
+    _report_exception_health(result)
 
     report: List[Dict[str, Any]] = list(operational)
     suppressed_error_count = 0
@@ -368,11 +383,11 @@ def _apply_exceptions(
     return report, suppressed_error_count, len(result["suppressed"])
 
 
-def _report_exception_health(result: Dict[str, List[Dict[str, Any]]], json_mode: bool) -> None:
+def _report_exception_health(result: Dict[str, List[Dict[str, Any]]]) -> None:
     """Warn to stderr about exceptions that matched nothing or have expired."""
     for ex in result["unused_exceptions"]:
         print(
-            f"warning: unused exception for rule \"{ex['rule']}\" " f"(matched no finding in this run): {ex['reason']}",
+            f"warning: unused exception for rule \"{ex['rule']}\" (matched no finding in this run): {ex['reason']}",
             file=sys.stderr,
         )
     for ex in result["expired_exceptions"]:

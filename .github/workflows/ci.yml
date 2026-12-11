@@ -11,6 +11,12 @@ name: CI
 # this workflow re-validates it. It installs everything from PUBLIC PyPI — the
 # private Dependably registry is GitLab-only.
 #
+# The mirror is one SSH-signed squash commit per release (this repository
+# requires signed commits), not GitLab's history: each commit on main here
+# carries a `GitLab-Source: <sha>` trailer naming the GitLab commit with the
+# same tree, and the `v*` tag is a signed tag at that squash commit. Commit
+# SHAs here therefore never match GitLab's.
+#
 # TruffleHog runs from the same digest-pinned image used by GitLab so the
 # scanner version can't drift between the two pipelines.
 
@@ -119,8 +125,8 @@ jobs:
 
   # Production-only CycloneDX 1.6 SBOM, uploaded as a build artifact on every run
   # (push / PR / tag). Generated from a venv with ONLY runtime deps installed
-  # (`pip install .`, not the `[dev]` extra), so it reflects exactly what ships on
-  # PyPI — pycheck itself declares no runtime dependencies, so this captures the true
+  # (`pip install .`, not the `[dev]` extra), so it reflects exactly what ships —
+  # pycheck itself declares no runtime dependencies, so this captures the true
   # shipped closure. On a `v*` tag the release job downloads this same sbom.json, signs
   # it (keyless OIDC/sigstore), and attaches it to the GitHub Release.
   sbom:
@@ -147,6 +153,10 @@ jobs:
   # exact built dist/* bytes by digest, and is retrievable by any consumer with:
   #   gh attestation verify <file> -R dependably/pycheck
   # This is what raises the released artifact from SLSA Build L0 to L2.
+  #
+  # This job publishes to no package index. The wheel goes to the private
+  # Dependably registry from GitLab's `publish` job alone; pycheck is not on
+  # public PyPI, so there is no PyPI upload here and no PYPI_API_TOKEN to set.
   release:
     needs: [secret-scan, vendor-corpus-check, lint, test, build, sbom]
     if: startsWith(github.ref, 'refs/tags/v')
@@ -161,10 +171,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      # Build ONCE into dist/. Every later step (attest, PyPI upload, release
-      # upload) consumes these exact bytes — nothing is rebuilt, so the provenance
-      # covers precisely what ships.
-      - run: python -m pip install --upgrade pip build twine
+      # Build ONCE into dist/. Every later step (attest, release upload) consumes
+      # these exact bytes — nothing is rebuilt, so the provenance covers precisely
+      # what ships.
+      - run: python -m pip install --upgrade pip build
       - run: python -m build
       # Signed build provenance over the wheel + sdist, by digest. Pinned to a
       # full commit SHA (the one third-party-style action this job adds).
@@ -172,18 +182,6 @@ jobs:
         uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
         with:
           subject-path: "dist/*"
-      # Publish to PyPI. Skipped (not failed) until PYPI_API_TOKEN is set, so the
-      # provenance + GitHub Release still produce on the first tagged run.
-      - name: Publish to PyPI
-        env:
-          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          set -eu
-          if [ -z "${PYPI_API_TOKEN:-}" ]; then
-            echo "PYPI_API_TOKEN not set — skipping PyPI upload (provenance + GitHub Release still produced)."
-            exit 0
-          fi
-          twine upload dist/* -u __token__ -p "$PYPI_API_TOKEN"
       # Attach the attested wheel + sdist to a GitHub Release so the exact signed
       # bytes are downloadable and verifiable by digest.
       - name: Publish dist to the GitHub Release

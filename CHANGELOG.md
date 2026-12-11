@@ -6,6 +6,27 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-10
+### Added
+- **The SBOM is also published to Dependably** from the default branch
+  (`sbom-publish-dependably`), beside the existing Dependency-Track upload. It needs a
+  `DEPENDABLY_SBOM_TOKEN` with the SBOM upload scope; until that is confirmed the job is
+  allowed to fail, so a missing token is a visible warning rather than a silent skip.
+
+### Changed
+- **The GitHub mirror is now a chain of signed squash commits.** The public repository
+  requires signed commits on every branch, and GitLab's history is unsigned, so the plain
+  `git push` in `publish-github` was being rejected. The job now runs
+  `ci/mirror-to-github.sh`, which writes the release commit's tree as one SSH-signed
+  commit on top of GitHub's `main` (with a `GitLab-Source:` trailer naming the GitLab
+  commit) and a signed annotated tag at that commit. The trees match GitLab's; the commit
+  SHAs do not. Only the tag being released is mirrored, where `--tags` used to push all
+  of them, and the token no longer sits in the remote URL.
+- **The GitHub release workflow no longer has a PyPI upload step.** It was skipped unless
+  a `PYPI_API_TOKEN` secret existed, and pycheck is published to the private Dependably
+  registry only, so the step could do nothing except publish somewhere it should not.
+  The GitHub Release, the build provenance and the signed SBOM are unchanged.
+
 
 ## [1.6.0] - 2026-09-15
 ### Added

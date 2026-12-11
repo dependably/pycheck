@@ -7,11 +7,19 @@
 #            checks) on a release-tag pipeline only
 #   build    wheel + sdist (python -m build), kept as a job artifact
 #   sbom     generate a CycloneDX SBOM (every pipeline); publish it to a
-#            Dependency-Track server on the default branch
+#            Dependency-Track server and to Dependably on the default branch
 #   publish  manual gate, reachable only once a `vX.Y.Z` tag's identity is
 #            verified, that uploads the built distributions to the private
 #            registry; a sibling `publish-github` job mirrors the source to the
 #            public GitHub repo (re-validated by .github/workflows/ci.yml there)
+#
+# The GitHub mirror is NOT a copy of this history. GitHub requires signed
+# commits on every branch and GitLab history is unsigned, so `publish-github`
+# (ci/mirror-to-github.sh) pushes one SSH-signed squash commit per release on
+# top of GitHub's main, plus a signed annotated tag at that commit. GitHub main
+# is therefore a chain of signed squash commits, each carrying a
+# `GitLab-Source: <sha>` trailer naming the GitLab commit it was made from: the
+# trees are identical, the commit SHAs are not.
 #
 # Mirrors the checker-npm / dependably-community pipelines: scanner images are
 # pinned by digest so versions can't drift; the base python image is pinned by
@@ -24,6 +32,19 @@
 #   dependencyTrack_token DT API key with BOM_UPLOAD + PROJECT_CREATION_UPLOAD
 #   SONAR_TOKEN           SonarQube analysis token (masked)
 #   SONAR_HOST_URL        SonarQube server base URL
+#   DEPENDABLY_SBOM_TOKEN Dependably token minted with the "SBOM upload" scope
+#                         (sbom-publish-dependably; a warning, not a failed
+#                         pipeline, while it is absent)
+# Group-level variables this pipeline reads (defined on the moonlitlabs group,
+# not here), all used by `publish-github`:
+#   GITHUB_TOKEN             Masked — `contents: write` on dependably/pycheck
+#   RELEASE_SIGNING_KEY_B64  Protected + Masked — base64 of the release bot's
+#                            passphrase-less SSH signing key
+#   RELEASE_BOT_EMAIL        a verified email of the GitHub account that holds
+#                            that key (the committer identity GitHub verifies)
+# A protected variable is only handed to a pipeline on a protected ref, so the
+# `vX.Y.Z` release tag must be a protected tag for the signing key to be present;
+# on an unprotected tag `publish-github` stops with a message saying so.
 
 # Container images come from the Dependably OCI pull-through proxy, not Docker Hub
 # directly. The runners cannot resolve Docker Hub's CDN
@@ -362,6 +383,71 @@ sbom-publish:
         *) echo "SBOM upload failed (HTTP $status):" >&2; cat /tmp/bom.out >&2; exit 1;;
       esac
 
+# Publish the same SBOM to Dependably, beside the Dependency-Track upload above
+# (which is unchanged). Default branch only, serialized. One PUT with the
+# CycloneDX document as the body and the target in the query string: autoCreate
+# stands the project and version up on first upload, isLatest promotes it, and a
+# re-upload of the same version is a merge rather than a duplicate. The project
+# name comes from pyproject.toml. The version label is `main` for the moving head and never asks for promotion, so `latest`
+# stays on a shipped release and a released version's inventory is never overwritten by
+# unreleased code (same convention as dependably-community). Modelled on dependably-mcp's
+# `sbom-publish-dependably`; there is no SARIF step because this pipeline
+# produces no reachability SARIF.
+#
+# Authenticates with DEPENDABLY_SBOM_TOKEN, a token minted with the "SBOM
+# upload" scope (the endpoint checks the `sbom:upload` capability, which
+# REGISTRY_KEY and REGISTRY_PUBLISH_KEY do not carry), against REGISTRY_URL.
+#
+# allow_failure: it is not yet known whether DEPENDABLY_SBOM_TOKEN is available
+# to this project. The job always runs on the default branch and FAILS with a
+# clear message when the token is empty, so a missing token shows as a visible
+# warning on the pipeline: neither a silently skipped job nor a red main. Drop
+# allow_failure once the token is confirmed and the first upload has succeeded.
+sbom-publish-dependably:
+  stage: sbom
+  interruptible: false  # don't cancel an in-flight upload
+  needs:
+    - job: sbom
+      artifacts: true
+  resource_group: sbom-publish-dependably
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  allow_failure: true
+  script:
+    - |
+      if [ -z "${REGISTRY_URL:-}" ] || [ -z "${DEPENDABLY_SBOM_TOKEN:-}" ]; then
+        echo "ERROR: REGISTRY_URL and DEPENDABLY_SBOM_TOKEN must be set as CI/CD variables; the SBOM was NOT published to Dependably." >&2
+        echo "       DEPENDABLY_SBOM_TOKEN needs the SBOM upload scope. If it is Protected and still empty here, this ref is not protected." >&2
+        exit 1
+      fi
+    - apt-get update && apt-get install --yes --no-install-recommends curl ca-certificates
+    - |
+      set -eu
+      if [ ! -s sbom.json ]; then
+        echo "ERROR: sbom.json (from the sbom job artifact) is missing." >&2
+        exit 1
+      fi
+      BASE="${REGISTRY_URL%/}"
+      PROJECT=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['name'])")
+      VERSION="${CI_COMMIT_TAG:-main}"
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then IS_LATEST=true; else IS_LATEST=false; fi
+      if [ -z "$PROJECT" ] || [ -z "$VERSION" ]; then
+        echo "ERROR: could not read project.name / project.version from pyproject.toml." >&2
+        exit 1
+      fi
+      echo "Publishing SBOM ($(wc -c < sbom.json) bytes) for $PROJECT@$VERSION to $BASE/api/v1/sbom"
+      status=$(curl -sS -o /tmp/sbom.out -w '%{http_code}' \
+        -X PUT "$BASE/api/v1/sbom?projectName=$PROJECT&projectVersion=$VERSION&autoCreate=true&isLatest=$IS_LATEST" \
+        -H "Authorization: Bearer $DEPENDABLY_SBOM_TOKEN" \
+        -H "Content-Type: application/json" \
+        -H "Accept: application/json, application/problem+json" \
+        --data-binary @sbom.json)
+      case "$status" in
+        200) echo "✓ SBOM uploaded to Dependably:"; cat /tmp/sbom.out; echo;;
+        403) echo "SBOM upload to Dependably refused (HTTP 403): DEPENDABLY_SBOM_TOKEN lacks the sbom:upload capability. Mint it with the SBOM upload scope in Dependably (Tokens)." >&2; cat /tmp/sbom.out >&2; exit 1;;
+        *) echo "SBOM upload to Dependably failed (HTTP $status):" >&2; cat /tmp/sbom.out >&2; exit 1;;
+      esac
+
 # Upload built distributions to the private registry. Gated on an annotated
 # `vX.Y.Z` tag rather than the default branch (Dependably.pycheck#29) — a
 # published artefact is then reproducible from a ref: `validate-release-tag`
@@ -416,22 +502,32 @@ publish:
 # validate-release-tag) on this tag pipeline has passed — i.e. "only when the
 # release tag is verified and green." Gated on the same annotated `vX.Y.Z` tag
 # as `publish` (Dependably.pycheck#29), not the default branch, for the same
-# reproducible-from-a-ref reason. Manual approval kept, serialized. Pushes this
-# commit (and tags) to GitHub's main; the GitHub Actions CI
-# (.github/workflows/ci.yml) then re-runs trufflehog/tests/build there against
-# the public registries.
+# reproducible-from-a-ref reason. Manual approval kept, serialized.
 #
-# Required CI/CD variable (Settings → CI/CD → Variables, "Masked", PROTECTED so
-# only a protected ref — the default branch or a protected `v*` tag — can read it):
-#   GITHUB_TOKEN  GitHub PAT (or fine-grained token) with `contents: write` on
-#                 dependably/pycheck
+# GitHub's "Require signed commits" ruleset rejects GitLab's unsigned history,
+# so ci/mirror-to-github.sh does not push it. It writes this commit's tree as
+# ONE squash commit on top of GitHub's current main, SSH-signed by the release
+# bot and carrying a `GitLab-Source: <this commit>` trailer, then creates a
+# signed annotated tag of the same name at that squash commit and pushes both
+# atomically (no --force, no --tags: only this pipeline's tag is mirrored). The
+# tag on GitHub is therefore a different object, at a different commit SHA, from
+# the GitLab tag validate-release-tag checked; what the two share is the tree.
+# The script refuses to run if GitHub's main is not something GitLab published
+# (drift guard), and never moves a tag that already exists there. The GitHub
+# Actions CI (.github/workflows/ci.yml) then re-runs trufflehog/tests/build
+# there against the public registries.
+#
+# Group-level CI/CD variables (see the header): GITHUB_TOKEN,
+# RELEASE_SIGNING_KEY_B64 (protected: the `v*` tag must be a protected tag or
+# the key is empty and the script stops), RELEASE_BOT_EMAIL.
 publish-github:
   stage: publish
   interruptible: false  # don't interrupt an in-flight push
   resource_group: publish-github
   variables:
-    # Pristine full-history clone so the mirror push carries the complete history
-    # and tags, not a shallow build dir.
+    # Pristine full-history clone: the script's drift guard has to resolve
+    # GitHub's head back to a commit in this repository, which a shallow build
+    # dir cannot do.
     GIT_STRATEGY: clone
     GIT_DEPTH: 0
   rules:
@@ -439,18 +535,9 @@ publish-github:
       when: manual
       allow_failure: false
   before_script:
-    # python:3.12-slim ships without git; the runner clones via its own git, but
-    # the script below shells out to git directly, so install it here.
-    - apt-get update && apt-get install --yes --no-install-recommends git ca-certificates
+    # python:3.12-slim ships without git or ssh-keygen; the runner clones via its
+    # own git, but the script shells out to git directly and signs with
+    # ssh-keygen (openssh-client), so install them here.
+    - apt-get update && apt-get install --yes --no-install-recommends git ca-certificates openssh-client
   script:
-    - |
-      set -eu
-      if [ -z "${GITHUB_TOKEN:-}" ]; then
-        echo "ERROR: GITHUB_TOKEN is not set — cannot mirror to GitHub." >&2
-        exit 1
-      fi
-      git remote remove github 2>/dev/null || true
-      git remote add github "https://x-access-token:${GITHUB_TOKEN}@github.com/dependably/pycheck.git"
-      echo "Mirroring $CI_COMMIT_SHORT_SHA to github.com/dependably/pycheck (main)"
-      git push github "HEAD:refs/heads/$CI_DEFAULT_BRANCH"
-      git push github --tags
+    - bash ci/mirror-to-github.sh dependably/pycheck

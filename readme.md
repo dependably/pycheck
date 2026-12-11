@@ -136,7 +136,7 @@ schema, so every tool in the suite parses the same way:
 ```json
 {
   "tool": "Dependably.pycheck",
-  "toolVersion": "1.6.0",
+  "toolVersion": "1.6.1",
   "schemaVersion": "1.0",
   "target": "src",
   "summary": {
@@ -204,7 +204,7 @@ def load(path: "safe_load") -> None:
 ```json
 {
   "tool": "Dependably.pycheck",
-  "toolVersion": "1.6.0",
+  "toolVersion": "1.6.1",
   "schemaVersion": "1.1",
   "documentType": "imports",
   "target": ".",

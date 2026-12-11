@@ -36,6 +36,7 @@ except ImportError:  # pragma: no cover - import shim
 SELECTORS = ["package", "path", "symbol", "id"]
 
 _EXPIRES_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_FORMAT = "%Y-%m-%d"
 
 # Regex metacharacters escaped when translating a glob literal to a pattern.
 _GLOB_META = re.compile(r"[.+^${}()|\[\]\\]")
@@ -211,7 +212,7 @@ def _validate_selectors(
         # OWN section but is tolerated in ``common`` (it simply never matches).
         if source == "own" and sel not in applicable:
             raise ExceptionConfigError(
-                f'exception selector "{sel}" is not applicable to this tool ' f'(applicable: {", ".join(applicable)})',
+                f'exception selector "{sel}" is not applicable to this tool (applicable: {", ".join(applicable)})',
                 "EXCEPTION_BAD_SELECTOR",
                 at,
             )
@@ -240,7 +241,7 @@ def _build_selectors(entry: Dict[str, Any], rule: str) -> Dict[str, Any]:
 
 def _parseable_date(value: str) -> bool:
     try:
-        datetime.strptime(value, "%Y-%m-%d")
+        datetime.strptime(value, _DATE_FORMAT)
         return True
     except ValueError:
         return False
@@ -255,7 +256,7 @@ def _to_date(today: Union[None, str, date, datetime]) -> date:
     if isinstance(today, date):
         return today
     if isinstance(today, str):
-        return datetime.strptime(today, "%Y-%m-%d").date()
+        return datetime.strptime(today, _DATE_FORMAT).date()
     return datetime.now(timezone.utc).date()
 
 
@@ -264,7 +265,7 @@ def is_expired(exception: Dict[str, Any], today: Union[None, str, date, datetime
     expires = exception.get("expires")
     if not expires:
         return False
-    exp = datetime.strptime(expires, "%Y-%m-%d").date()
+    exp = datetime.strptime(expires, _DATE_FORMAT).date()
     return _to_date(today) > exp
 
 

@@ -134,7 +134,7 @@ class SharedConfigError(ImportCheckerError):
         self.context = context or {}
 
 
-class Warning_:  # noqa: N801 - simple record; leading-cap avoids shadowing builtin
+class ConfigWarning:
     """A non-gating config warning (spec §11). Rendered to stderr by callers."""
 
     __slots__ = ("code", "message")
@@ -144,10 +144,10 @@ class Warning_:  # noqa: N801 - simple record; leading-cap avoids shadowing buil
         self.message = message
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, Warning_) and other.code == self.code and other.message == self.message
+        return isinstance(other, ConfigWarning) and other.code == self.code and other.message == self.message
 
     def __repr__(self) -> str:
-        return f"Warning_({self.code!r}, {self.message!r})"
+        return f"ConfigWarning({self.code!r}, {self.message!r})"
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +167,7 @@ def load_config(target: Optional[Path] = None, config_path: Optional[Path] = Non
           "exclude": [ glob strings ],
           "fail_on": { "severity"?: str, "count"?: int } | None,
           "allowed_registry_hosts": [ lowercased hostnames ],
-          "warnings": [ Warning_ ],
+          "warnings": [ ConfigWarning ],
         }
 
     Raises :class:`SharedConfigError` (typed ``code``) on a malformed config, and
@@ -181,7 +181,7 @@ def load_config(target: Optional[Path] = None, config_path: Optional[Path] = Non
     parsed = _read_and_parse(path)
     _validate_shape(parsed, path)
 
-    warnings: List[Warning_] = list(disc_warnings)
+    warnings: List[ConfigWarning] = list(disc_warnings)
     model = _resolve_tool_section(parsed, warnings)
     model["config_path"] = path
     model["allowed_registry_hosts"] = _collect_hosts(parsed)
@@ -216,21 +216,21 @@ def _empty_model() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _locate_config(target: Optional[Path], config_path: Optional[Path]) -> Tuple[Optional[Path], List[Warning_]]:
+def _locate_config(target: Optional[Path], config_path: Optional[Path]) -> Tuple[Optional[Path], List[ConfigWarning]]:
     if config_path is not None:
         path = Path(config_path)
         if not path.is_file():
             raise ImportCheckerError(f"config file not found: {path}")
         # --config accepts either file name; emit the deprecation warning only
         # when the explicit file is actually the deprecated name.
-        warnings: List[Warning_] = []
+        warnings: List[ConfigWarning] = []
         if path.name == DEPRECATED_CONFIG_FILENAME:
             warnings.append(_deprecated_filename_warning())
         return path, warnings
     return _discover_config(target)
 
 
-def _discover_config(target: Optional[Path]) -> Tuple[Optional[Path], List[Warning_]]:
+def _discover_config(target: Optional[Path]) -> Tuple[Optional[Path], List[ConfigWarning]]:
     """Walk up from ``target``'s directory to the filesystem root.
 
     At each level ``.dependably`` is preferred over ``.dependably-check``. A
@@ -245,7 +245,7 @@ def _discover_config(target: Optional[Path]) -> Tuple[Optional[Path], List[Warni
         canonical = current / CONFIG_FILENAME
         deprecated = current / DEPRECATED_CONFIG_FILENAME
         if canonical.is_file():
-            warnings: List[Warning_] = []
+            warnings: List[ConfigWarning] = []
             if deprecated.is_file():
                 warnings.append(_both_files_warning(current))
             return canonical, warnings
@@ -256,15 +256,15 @@ def _discover_config(target: Optional[Path]) -> Tuple[Optional[Path], List[Warni
     return None, []
 
 
-def _deprecated_filename_warning() -> Warning_:
-    return Warning_(
+def _deprecated_filename_warning() -> ConfigWarning:
+    return ConfigWarning(
         "DEPRECATED_FILENAME",
         f"{DEPRECATED_CONFIG_FILENAME} is deprecated; rename it to {CONFIG_FILENAME}",
     )
 
 
-def _both_files_warning(directory: Path) -> Warning_:
-    return Warning_(
+def _both_files_warning(directory: Path) -> ConfigWarning:
+    return ConfigWarning(
         "BOTH_FILES_PRESENT",
         f"both {CONFIG_FILENAME} and {DEPRECATED_CONFIG_FILENAME} found in {directory}; "
         f"using {CONFIG_FILENAME} ({DEPRECATED_CONFIG_FILENAME} is ignored -- delete it)",
@@ -310,7 +310,7 @@ def _validate_shape(parsed: Any, path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _resolve_tool_section(parsed: Dict[str, Any], warnings: List[Warning_]) -> Dict[str, Any]:
+def _resolve_tool_section(parsed: Dict[str, Any], warnings: List[ConfigWarning]) -> Dict[str, Any]:
     common = _as_section(parsed.get("common"))
     canonical = parsed.get(SECTION_KEY)
     alias = parsed.get(DEPRECATED_SECTION_KEY)
@@ -320,14 +320,14 @@ def _resolve_tool_section(parsed: Dict[str, Any], warnings: List[Warning_]) -> D
 
     if canonical is None and alias is not None:
         warnings.append(
-            Warning_(
+            ConfigWarning(
                 "DEPRECATED_ALIAS_SECTION",
                 f'section "{DEPRECATED_SECTION_KEY}" is deprecated; rename it to "{SECTION_KEY}"',
             )
         )
     elif canonical is not None and alias is not None:
         warnings.append(
-            Warning_(
+            ConfigWarning(
                 "DEPRECATED_ALIAS_SECTION",
                 f'both "{SECTION_KEY}" and "{DEPRECATED_SECTION_KEY}" sections present; using "{SECTION_KEY}"',
             )
@@ -353,7 +353,7 @@ def _as_section(section: Any) -> Dict[str, Any]:
     return section if isinstance(section, dict) else {}
 
 
-def _warn_unknown_keys(section: Dict[str, Any], label: str, warnings: List[Warning_]) -> None:
+def _warn_unknown_keys(section: Dict[str, Any], label: str, warnings: List[ConfigWarning]) -> None:
     """Warn about keys pycheck does not recognize in its own section.
 
     Only ever called for the tool's own section. ``common`` is deliberately not
@@ -362,7 +362,7 @@ def _warn_unknown_keys(section: Dict[str, Any], label: str, warnings: List[Warni
     """
     for key in section:
         if key not in _KNOWN_SECTION_KEYS:
-            warnings.append(Warning_("UNKNOWN_KEY", f'unknown key "{label}.{key}" in shared config -- ignoring'))
+            warnings.append(ConfigWarning("UNKNOWN_KEY", f'unknown key "{label}.{key}" in shared config -- ignoring'))
 
 
 def _merge_rules(common_rules: Any, tool_rules: Any) -> Dict[str, Any]:
@@ -426,6 +426,29 @@ def _union_list(a: Any, b: Any) -> List[Any]:
     return out
 
 
+def _require_fail_on_object(value: Any) -> None:
+    if value is not None and not isinstance(value, dict):
+        raise SharedConfigError("failOn must be an object", "INVALID_FAIL_ON")
+
+
+def _validated_fail_on_severity(severity: Any) -> str:
+    if not isinstance(severity, str) or severity.lower() not in _FAIL_ON_SEVERITIES:
+        raise SharedConfigError(
+            f"failOn.severity must be one of critical/high/moderate/low/info, got: {json.dumps(severity)}",
+            "INVALID_FAIL_ON",
+        )
+    return severity
+
+
+def _validated_fail_on_count(count: Any) -> int:
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        raise SharedConfigError(
+            f"failOn.count must be a non-negative integer, got: {json.dumps(count)}",
+            "INVALID_FAIL_ON",
+        )
+    return count
+
+
 def _merge_fail_on(common_fail_on: Any, tool_fail_on: Any) -> Optional[Dict[str, Any]]:
     """Merge two ``failOn`` maps per key (tool wins). Validates and returns None
     when neither sets a key."""
@@ -433,29 +456,15 @@ def _merge_fail_on(common_fail_on: Any, tool_fail_on: Any) -> Optional[Dict[str,
     t = tool_fail_on if isinstance(tool_fail_on, dict) else {}
     merged: Dict[str, Any] = {**c, **t}
     if "severity" not in merged and "count" not in merged:
-        if common_fail_on is not None and not isinstance(common_fail_on, dict):
-            raise SharedConfigError("failOn must be an object", "INVALID_FAIL_ON")
-        if tool_fail_on is not None and not isinstance(tool_fail_on, dict):
-            raise SharedConfigError("failOn must be an object", "INVALID_FAIL_ON")
+        _require_fail_on_object(common_fail_on)
+        _require_fail_on_object(tool_fail_on)
         return None
 
     result: Dict[str, Any] = {}
     if "severity" in merged:
-        severity = merged["severity"]
-        if not isinstance(severity, str) or severity.lower() not in _FAIL_ON_SEVERITIES:
-            raise SharedConfigError(
-                f"failOn.severity must be one of critical/high/moderate/low/info, got: {json.dumps(severity)}",
-                "INVALID_FAIL_ON",
-            )
-        result["severity"] = severity
+        result["severity"] = _validated_fail_on_severity(merged["severity"])
     if "count" in merged:
-        count = merged["count"]
-        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-            raise SharedConfigError(
-                f"failOn.count must be a non-negative integer, got: {json.dumps(count)}",
-                "INVALID_FAIL_ON",
-            )
-        result["count"] = count
+        result["count"] = _validated_fail_on_count(merged["count"])
     return result
 
 
