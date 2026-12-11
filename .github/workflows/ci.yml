@@ -86,7 +86,10 @@ jobs:
       - run: mypy src/
 
   test:
-    runs-on: ubuntu-latest
+    # Pinned, not `ubuntu-latest`: setup-python has no Python 3.9 build for
+    # Ubuntu 26.04, so the 3.9 leg cannot start there, and a failed leg skips
+    # `build` and `release`. 24.04 carries every version in the matrix.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

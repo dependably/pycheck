@@ -6,6 +6,13 @@ All notable changes to `pycheck` are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-10
+### Fixed
+- **The GitHub workflow's test matrix runs on `ubuntu-24.04`.** `ubuntu-latest` moved to
+  26.04, which has no Python 3.9 build for `setup-python`, so the 3.9 leg failed before
+  running a test and took the `build` and `release` jobs with it. That is why v1.6.1 has
+  no GitHub Release; the package itself was published to the Dependably registry.
+
 ## [1.6.1] - 2026-12-10
 ### Added
 - **The SBOM is also published to Dependably** from the default branch
